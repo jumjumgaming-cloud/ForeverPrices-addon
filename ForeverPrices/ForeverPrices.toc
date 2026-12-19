@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: ForeverPrices
+## Notes: Auction House, Neutral AH and Black Market prices in item tooltips, best place to sell, and price-gap deals.
+## Author: ForeverPrices
+## Version: 2.1.0
+## SavedVariables: ForeverPricesDB
+
+Version.lua
+Sync.lua
+Drops.lua
+ForeverPrices.lua

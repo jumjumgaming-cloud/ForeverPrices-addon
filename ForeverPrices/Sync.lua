@@ -1,0 +1,2 @@
+-- Written by the sync companion: the other PCs' latest ForeverPrices data, merged in when the addon loads.
+-- (Empty until the companion is set up: run companion\Setup-Sync.bat)
