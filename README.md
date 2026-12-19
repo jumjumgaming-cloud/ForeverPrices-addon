@@ -30,7 +30,15 @@ An auction house helper addon for **WoW Forever**: prices in item tooltips for b
 
 ## Updating
 
-Download the zip again and replace the `ForeverPrices` folder (with WoW closed). Your prices and history are kept: they're saved in `WTF\Account\...\SavedVariables`, not in the addon folder.
+In the `ForeverPrices` folder (inside `Interface\AddOns`):
+
+- **Turn on auto-update.bat** - double-click once. From then on it checks for a new version every hour (hidden, no window) and installs it. After an update, type `/reload` in the game and it says *Updated to a new version* in chat.
+- **Update ForeverPrices.bat** - double-click to check right now.
+- **Turn off auto-update.bat** - stops the hourly check.
+
+The updater only downloads from this page (no GitHub account needed) and only changes the `ForeverPrices` folder. Your prices and history are kept: they're saved in `WTF\Account\...\SavedVariables`, not in the addon folder. (You can also just download the zip again and replace the folder.)
+
+If Windows asks whether to run a downloaded file the first time, choose *More info* then *Run anyway*.
 
 ---
 

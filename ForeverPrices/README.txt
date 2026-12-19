@@ -26,8 +26,15 @@ WHAT YOU GET
   on a tooltip for the details.
 
 UPDATING
-Get the newest zip and replace the ForeverPrices folder (with WoW closed). Your prices and
-history are kept: they're saved in WTF\Account\...\SavedVariables, not in the addon folder.
+In this folder:
+- "Turn on auto-update.bat": double-click once. It then checks for a new version every hour
+  (hidden) and installs it. After an update type /reload in the game: it says
+  "Updated to a new version" in chat.
+- "Update ForeverPrices.bat": double-click to check right now.
+- "Turn off auto-update.bat": stops the hourly check.
+It only downloads from github.com/jumjumgaming-cloud/ForeverPrices-addon and only changes this
+folder. Your prices and history are kept: they're saved in WTF\Account\...\SavedVariables.
+If Windows asks the first time, choose "More info" and then "Run anyway".
 
 Drop chances (Drops.lua) come from the CMaNGOS Classic database (GPLv3):
 https://github.com/cmangos/classic-db

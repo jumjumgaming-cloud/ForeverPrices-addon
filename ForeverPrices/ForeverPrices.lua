@@ -2772,8 +2772,9 @@ local function FindTopSellers(kind, query)
     -- the same list for a minute unless something it depends on changed (it goes through every item
     -- seen on that AH - thousands)
     local key = table.concat({ kind, tostring(m.scan), query or "", DB.settings.minFlip or 0, Flip.Batch(), Flip.TopSort(), DB.statsGen or 0 }, "|")
-    local c = Flip.topCache
-    if c and c.key == key and GetTime() - c.at < 60 then
+    Flip.topCache = Flip.topCache or {}
+    local c = Flip.topCache[key]
+    if c and GetTime() - c.at < 60 then
         Flip.below = c.below
         return c.list
     end
@@ -2844,7 +2845,7 @@ local function FindTopSellers(kind, query)
             return a.id < b.id
         end)
         Flip.vendorUnknown = unknown
-        Flip.topCache = { key = key, at = GetTime(), list = list, below = Flip.below }
+        Flip.topCache[key] = { at = GetTime(), list = list, below = Flip.below }
         return list
     end
     local listed = {}
@@ -2915,7 +2916,7 @@ local function FindTopSellers(kind, query)
         elseif a.gold ~= b.gold then return a.gold > b.gold end
         return a.id < b.id
     end)
-    Flip.topCache = { key = key, at = GetTime(), list = list, below = Flip.below }
+    Flip.topCache[key] = { at = GetTime(), list = list, below = Flip.below }
     return list
 end
 
@@ -3118,8 +3119,11 @@ Flip.ShowTop = function(...) return ShowTopSellers(...) end -- (the AH's Top Sel
 -- (it used to wait until the AH was opened again)
 scanInfo.onDone = function()
     Flip.topCache = nil
-    if Flip.topWin and Flip.topWin:IsShown() and Flip.TopTabDraw then Flip.TopTabDraw() end
-    if dealsFrame and dealsFrame:IsShown() and (view.mode == "topF" or view.mode == "topN") then dealsFrame:Refresh() end
+    -- (the new data read in the background first: no stutter when the list redraws)
+    Drops.Warm(function()
+        if Flip.topWin and Flip.topWin:IsShown() and Flip.TopTabDraw then Flip.TopTabDraw() end
+        if dealsFrame and dealsFrame:IsShown() and (view.mode == "topF" or view.mode == "topN") then dealsFrame:Refresh() end
+    end)
 end
 
 -- The items costing you money: 3+ postings in a row unsold on an AH, biggest losses first.
@@ -7435,6 +7439,9 @@ do
         -- in the Sell window while the slot is empty; while an item is in it, its listings show there
         local pane = Pane()
         if pane and SellSlotItem() then win:Hide() return end
+        -- Live on and the pane shows an item's listings (you just posted your last stack and are
+        -- watching the market): those stay in view. The bag list is for when Live is off.
+        if pane and Flip.LiveWatching and Flip.LiveWatching() then win:Hide() return end
         local now = GetTime()
         if not force and win:IsShown() and now - last < 1 then return end
         last = now
@@ -8302,14 +8309,15 @@ do
     local function Current()
         local ah = AuctionHouseFrame
         if not (ah and ah:IsShown()) then return end
+        local function on(f) return type(f) == "table" and f.IsShown and f:IsShown() end
         local cb = ah.CommoditiesBuyFrame
-        if cb and cb:IsShown() and cb.ItemList and cb.ItemList.itemID then return "commodity", cb.ItemList.itemID end
+        if on(cb) and cb.ItemList and cb.ItemList.itemID then return "commodity", cb.ItemList.itemID end
         local ib = ah.ItemBuyFrame
-        if ib and ib:IsShown() and ib.itemKey then return "item", ib.itemKey end
+        if on(ib) and ib.itemKey then return "item", ib.itemKey end
         local cs = ah.CommoditiesSellList
-        if cs and cs:IsShown() and cs.itemID then return "commodity", cs.itemID end
+        if on(cs) and cs.itemID then return "commodity", cs.itemID end
         local is, isf = ah.ItemSellList, ah.ItemSellFrame
-        if is and is:IsShown() and isf and isf.GetItem then
+        if on(is) and type(isf) == "table" and isf.GetItem then
             local loc = isf:GetItem()
             if loc and C_Item.DoesItemExist(loc) then
                 local key = C_AuctionHouse.GetItemKeyFromItem(loc)
@@ -8383,6 +8391,9 @@ do
         rf.fpLive = cb
         toggles[#toggles + 1] = cb
     end
+
+    -- what Live is refreshing right now (nil when it's off or there's no list on screen)
+    Flip.LiveWatching = function() if IsOn() then return Current() end end
 
     function LiveMonitor.Toggle()
         DB.settings.live = not IsOn()
@@ -13470,32 +13481,80 @@ do
         return sold, before, nowP
     end
 
+    -- Kept per AH until its next scan (at most 10 minutes; recomputed for an item whose history or
+    -- latest price changed since): the Top Sellers list asks this for every item seen on an AH -
+    -- thousands, about 435,000 price points - and switching its tab or sort used to read them all again
+    -- (0.4-0.8 s of stutter).
+    Drops.memo = {}
     function Drops.Today(kind, id)
         if DB.settings and DB.settings.trendSimple then return Drops.TodaySimple(kind, id) end
+        local m = Market(kind)
+        local str = m.ser and m.ser[id]
+        if not str then return nil end
+        local now = time()
+        local c = Drops.memo[kind]
+        if not c or c.scan ~= m.scan or now - c.at > 600 then c = { scan = m.scan, at = now, v = {} } Drops.memo[kind] = c end
+        local e = m.items[id]
+        local et = e and e.t or 0
+        local hit = c.v[id]
+        local tail = str:sub(-24) -- (with the length: the same history, its newest points included)
+        if hit and hit[4] == #str and hit[5] == et and hit[6] == tail then
+            if hit[1] == false then return nil end
+            return hit[1], hit[2], hit[3]
+        end
+        local sold, before, nowP = Drops.TodayRead(kind, id, str, now, e)
+        c.v[id] = { sold == nil and false or sold, before, nowP, #str, et, tail }
+        return sold, before, nowP
+    end
+    -- Fill that in the background, a few milliseconds a frame (after a scan, and when the AH opens), so
+    -- the Top Sellers list is ready when you open it; then done().
+    function Drops.Warm(done)
+        Drops.warmToken = (Drops.warmToken or 0) + 1
+        local tok = Drops.warmToken
+        local ks, ids = {}, {}
+        for _, k in ipairs({ "Faction", "Neutral" }) do
+            for id in pairs(Market(k).ser or {}) do ks[#ks + 1] = k ids[#ids + 1] = id end
+        end
+        local i = 0
+        local function step()
+            if tok ~= Drops.warmToken then return end -- (a newer one took over)
+            local stop = debugprofilestop() + 4
+            while i < #ids do
+                i = i + 1
+                pcall(Drops.Today, ks[i], ids[i])
+                if i % 50 == 0 and debugprofilestop() > stop then break end
+            end
+            if i < #ids then C_Timer.After(0, step) elseif done then done() end
+        end
+        step()
+    end
+
+    function Drops.TodayRead(kind, id, str, now, e)
         -- the middle prices, so one odd scan can't make the day's move (Silverleaf showed 49c -> 20c off a
         -- single 49c scan; its middle a day ago was 19c): a day ago = the middle of the scans 20-36 hours
         -- back (else the last one before that, up to 3 days, else the day's first); now = the middle of
         -- the last 6 hours' (else the day's last listed), the latest scan counted in. Sold: every sale seen
         -- in the last 24 hours.
-        local now = time()
         local start = now - 86400
         local sold, any = 0, false
         local old, new, lastBefore, firstIn, lastIn = {}, {}, nil, nil, nil
-        for _, pt in ipairs(Series.Get(kind, id)) do
-            if pt.t >= start then
+        local a36, a20, a72, a6 = now - 36 * 3600, now - 20 * 3600, now - 72 * 3600, now - 6 * 3600
+        -- the points read straight from the saved text (as Series.Get does, without a table for each)
+        for ts, ps, qs, ss in str:gmatch("(%x+):(%x+):(%x+):(%x+)") do
+            local t, p, q = tonumber(ts, 16) * 60, tonumber(ps, 16), tonumber(qs, 16)
+            if t >= start then
                 any = true
-                sold = sold + (pt.s or 0)
-                firstIn = firstIn or pt.p
-                if (pt.q or 0) > 0 then lastIn = pt.p end
+                sold = sold + (tonumber(ss, 16) or 0)
+                firstIn = firstIn or p
+                if q > 0 then lastIn = p end
             end
-            if (pt.q or 0) > 0 then
-                if pt.t >= now - 36 * 3600 and pt.t <= now - 20 * 3600 then old[#old + 1] = pt.p end
-                if pt.t < now - 20 * 3600 and pt.t >= now - 72 * 3600 then lastBefore = pt.p end
-                if pt.t >= now - 6 * 3600 then new[#new + 1] = pt.p end
+            if q > 0 then
+                if t >= a36 and t <= a20 then old[#old + 1] = p end
+                if t < a20 and t >= a72 then lastBefore = p end
+                if t >= a6 then new[#new + 1] = p end
             end
         end
         if not any then return nil end
-        local e = Market(kind).items[id]
         if e and e.t and e.t >= now - 6 * 3600 and (e.q or 0) > 0 then new[#new + 1] = e.p end
         local before = Mid(old) or lastBefore or firstIn
         local nowP = Mid(new) or lastIn
@@ -17990,6 +18049,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
         currentAH, currentAuctioneer = DetectAHKind()
         if scanInfo.AutoOpened then scanInfo.AutoOpened() end
         SetupAHUI()
+        -- the Top Sellers numbers, read in the background (a second or two) so the tab opens smoothly
+        C_Timer.After(1, function() pcall(Drops.Warm) end)
         -- a farm session ended since the last report: what you brought back is worth this
         C_Timer.After(0.5, function() pcall(Drops.ShowReport) end)
         C_Timer.After(1, function()
