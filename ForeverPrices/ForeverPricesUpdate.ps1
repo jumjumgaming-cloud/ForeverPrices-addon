@@ -63,6 +63,10 @@ function Register-Auto {
     if ($ok) { Set-Content -Path $Marker -Value '2' }
     return $ok
 }
+# a .bat from before they could update themselves (they now start with a hand-over to a temp copy)
+function Test-OldBat([string]$f) {
+    (Test-Path $f) -and -not (Select-String -Path $f -Pattern '--run' -SimpleMatch -Quiet)
+}
 function Set-AutoFlag {
     $null = schtasks /Query /TN $Task 2>$null
     $on = ($LASTEXITCODE -eq 0)
@@ -89,6 +93,8 @@ try {
     $cur = ''
     $vf = Join-Path $Addon 'version.txt'
     if (Test-Path $vf) { $cur = (Get-Content $vf -Raw).Trim() }
+    # .bat files from before they could be updated: fetch this version again to replace them
+    if ($latest -eq $cur -and @(Get-ChildItem -Path $Addon -Filter *.bat | Where-Object { Test-OldBat $_.FullName }).Count) { $cur = '' }
     if ($latest -eq $cur) { Say "Up to date ($cur)."; Set-AutoFlag; exit 0 }
 
     $tmp = Join-Path $env:TEMP ('ForeverPrices-' + [guid]::NewGuid().ToString('N'))
@@ -100,12 +106,29 @@ try {
         if (-not (Test-Path (Join-Path $src 'ForeverPrices.toc')) -or -not (Test-Path (Join-Path $src 'ForeverPrices.lua'))) {
             throw 'the download looks wrong (no ForeverPrices.toc / ForeverPrices.lua) - nothing was changed'
         }
-        # every file of the new version; a .bat that's already here stays (Windows reads a running .bat
-        # as it goes - replacing it mid-run can break it; they rarely change)
+        # every file of the new version, the .bat files too: new-style ones run from a copy in the temp
+        # folder, so replacing them is safe even while one is open. An old-style one may be the very file
+        # that started this update (Windows reads a running .bat line by line, so swapping it now would
+        # scramble the rest of it): that one is replaced right after its window closes.
+        $parent = $null
+        try { $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" | ForEach-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)" } } catch { }
+        $fromBat = ($parent -and $parent.Name -ieq 'cmd.exe')
+        $later = @()
         Get-ChildItem -Path $src -File | ForEach-Object {
             $dest = Join-Path $Addon $_.Name
-            if ($_.Extension -ieq '.bat' -and (Test-Path $dest)) { return }
+            if ($fromBat -and $_.Extension -ieq '.bat' -and (Test-OldBat $dest)) { $later += $_; return }
             Copy-Item -Path $_.FullName -Destination $dest -Force
+        }
+        if ($later.Count) {
+            $stage = Join-Path $env:TEMP ('ForeverPrices-bats-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $stage | Out-Null
+            $later | ForEach-Object { Copy-Item -Path $_.FullName -Destination $stage }
+            $q = { param($p) "'" + $p.Replace("'", "''") + "'" }
+            $cmd = "Wait-Process -Id $($parent.ProcessId) -ErrorAction SilentlyContinue; " +
+                   "Copy-Item -Path (Join-Path $(& $q $stage) '*.bat') -Destination $(& $q $Addon) -Force; " +
+                   "Remove-Item -Path $(& $q $stage) -Recurse -Force"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+            Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc
         }
         Say "Updated ForeverPrices: $cur -> $latest. Type /reload in the game (or restart it) to load it."
     } finally {
