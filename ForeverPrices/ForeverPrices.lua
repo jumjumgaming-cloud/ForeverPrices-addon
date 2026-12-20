@@ -5684,6 +5684,18 @@ end
 
 local lastSold = { msg = nil, at = 0, suffix = nil }
 
+-- A sale's sound: Warsong Gulch's "flag taken" horn, your faction's (PVPFlagTakenHorde 8212,
+-- PVPFlagTakenAlliance 8174). Once for a batch of sales; on the Master channel, so it plays with sound
+-- effects turned down. /fp sound off to stop.
+PriceHist.SaleSound = function(test)
+    if not test and DB.settings and DB.settings.noSaleSound then return end
+    local now = GetTime()
+    if not test and PriceHist.soundAt and now - PriceHist.soundAt < 3 then return end
+    PriceHist.soundAt = now
+    local kit = (UnitFactionGroup and UnitFactionGroup("player") == "Alliance") and 8174 or 8212
+    if PlaySound then pcall(PlaySound, kit, "Master") end
+end
+
 -- Called for "A buyer has been found for your auction of X." Returns the text to add to that line.
 local ownedSyncPending -- a background refresh of your auctions list is on its way
 local function OnSoldMessage(msg)
@@ -5691,6 +5703,7 @@ local function OnSoldMessage(msg)
     if lastSold.msg == msg and now == lastSold.at then return lastSold.suffix end -- same line, several chat windows (same frame)
     local name = msg:match(SOLD_PATTERN)
     if not name then return end
+    PriceHist.SaleSound()
     local qtyInName = name:match("%((%d+)%)%s*$") or name:match("[xX](%d+)%s*$")
     name = name:gsub("%s*%(%d+%)%s*$", ""):gsub("%s*[xX]%d+%s*$", "")
 
@@ -12405,6 +12418,16 @@ SlashCmdList.FOREVERPRICES = function(msg)
         Drops.NodeDebug()
     elseif cmd == "sinks" or cmd == "losers" then
         ShowWindow("sinks")
+    elseif cmd == "sound" then
+        if a1 == "test" then
+            PriceHist.SaleSound(true)
+            Print("That's the sound for a sale.")
+        else
+            DB.settings.noSaleSound = (a1 == "off") or nil
+            Print(DB.settings.noSaleSound and "Sale sound is off (/fp sound on to hear it again)."
+                or "Sale sound is on: Warsong Gulch's flag horn when an auction sells (/fp sound off to stop, /fp sound test to hear it).")
+            if not DB.settings.noSaleSound then PriceHist.SaleSound(true) end
+        end
     elseif cmd == "updates" then
         DB.settings.noUpdateNews = (a1 == "off") or nil
         Print(DB.settings.noUpdateNews and "Update news is off: ForeverPrices won't tell you when a new version is out."
@@ -12571,6 +12594,7 @@ SlashCmdList.FOREVERPRICES = function(msg)
         Print("  /fp chart <item> - a price chart (or Alt+Shift+click the item)")
         Print("  |cffffd100Money|r")
         Print("  /fp money - what you made today")
+        Print("  /fp sound off|on|test - the Warsong Gulch flag horn when an auction sells")
         Print("  /fp gold - gold on all your characters")
         Print("  /highscore - your best items; /highscore worst - your worst")
         Print("  /history - your last buys, posts and sales")
