@@ -4158,6 +4158,246 @@ function PriceHist.CharKey(first, guid)
     return rec.key
 end
 PriceHist.Me = function() return CharName() end
+-- The ruleset a character plays on: the server number in its ID ("Player-6952-0BBB51AD": "6952").
+-- Rulesets are separate servers - their own auction houses, no mail or gold between them.
+function PriceHist.Ruleset(guid)
+    guid = guid or (UnitGUID and UnitGUID("player"))
+    return type(guid) == "string" and guid:match("^Player%-(%d+)%-") or nil
+end
+-- the ruleset of one of your characters, by the name the addon keeps it by (nil: not known)
+function PriceHist.RulesetOf(key)
+    if not key then return nil end
+    for g, r in pairs(DB.chars or {}) do
+        if r.key == key then return PriceHist.Ruleset(g) end
+    end
+    return nil
+end
+-- Each ruleset's own records. Rulesets are separate servers (no trading, mail or gold between them), so
+-- nothing of yours crosses over: your trades and postings, flip profits, sales stats, mail list,
+-- favourites and their price alerts, gold records and scan log are kept in that ruleset's storage
+-- (DB.realms["#6952"].own) and moved into DB.ledger, DB.gold... while you play there - all the code
+-- that uses them stays as it was. Put back at logout, so each is saved in one place only.
+-- Shared by every ruleset (the same game world): farming (mobs, loot, spots, respawns, pace), item
+-- names, vendor prices, the AH deposit rates, your settings, and which characters are yours.
+do
+    local O = {}
+    PriceHist.Own = O
+    O.KEYS = { "ledger", "flipLog", "flipOld", "itemStats", "peerStats", "sinks", "mailTo", "mailGot", "mailHold",
+        "favs", "favGone", "favNative", "upkeep", "gold", "goldLog", "goldSession", "lotsClaimed", "scanLog" }
+    local PER_CHAR = { mailHold = true, favNative = true, gold = true, goldLog = true, goldSession = true, lotsClaimed = true }
+    local LISTS = { flipLog = true, mailGot = true, scanLog = true }
+    local BY_TIME = { mailTo = true, favs = true, favGone = true } -- maps whose entries say when (t, or the time itself)
+
+    local function own(rk)
+        DB.realms[rk] = DB.realms[rk] or {}
+        local b = DB.realms[rk]
+        b.own = b.own or {}
+        return b.own
+    end
+    local function copy1(t) local c = {} for k, v in pairs(t) do c[k] = v end return c end
+    local function keyRS(char)
+        local r = PriceHist.RulesetOf(char)
+        return r and ("#" .. r) or nil
+    end
+
+    -- One-off: the records from before (every ruleset together) go to the ruleset they're from - by
+    -- their character, else by when they happened (which ruleset was being played then), else to the
+    -- ruleset the old prices were from (or the one you're on).
+    function O.Split(here)
+        local owner = (type(DB.realmMoved) == "string" and DB.realmMoved ~= "" and DB.realmMoved) or here
+        -- when each ruleset was played: a repair's hint (exact windows) or records that name a character
+        local wins = type(DB.splitHint) == "table" and DB.splitHint or nil
+        local act = {}
+        local function note(char, t)
+            local rk = keyRS(char)
+            if rk and type(t) == "number" then act[#act + 1] = { t, rk } end
+        end
+        local L = type(DB.ledger) == "table" and DB.ledger or {}
+        for _, sub in ipairs({ "entries", "posts", "soldOut", "expNoted", "incoming" }) do
+            for _, x in ipairs(type(L[sub]) == "table" and L[sub] or {}) do note(x.char, x.t) end
+        end
+        for _, x in ipairs(type(DB.flipLog) == "table" and DB.flipLog or {}) do note(x.ch, x.t) end
+        for char, log in pairs(type(DB.goldLog) == "table" and DB.goldLog or {}) do
+            for _, x in ipairs(type(log) == "table" and log or {}) do note(char, x.t) end
+        end
+        for char, t in pairs(type(DB.charSeen) == "table" and DB.charSeen or {}) do note(char, t) end
+        local function byTime(t)
+            if type(t) ~= "number" then return nil end
+            if wins then
+                for _, w in ipairs(wins) do if t >= w[1] and t <= w[2] then return w[3] end end
+            end
+            local best, bd
+            for _, a in ipairs(act) do
+                local d = math.abs(a[1] - t)
+                if d <= 3 * 3600 and (not bd or d < bd) then best, bd = a[2], d end
+            end
+            return best
+        end
+        local function pick(char, t) return keyRS(char) or byTime(t) or owner end
+        local used = { [owner] = true }
+        local function put(rk, k, init)
+            used[rk] = true
+            local o = own(rk)
+            if o[k] == nil then o[k] = init or {} end
+            return o[k]
+        end
+        for _, k in ipairs(O.KEYS) do
+            local old = DB[k]
+            DB[k] = nil
+            if type(old) ~= "table" then
+                if old ~= nil and own(owner)[k] == nil then own(owner)[k] = old end
+            elseif k == "ledger" then
+                local scalars = {}
+                for sk, v in pairs(old) do
+                    if type(v) ~= "table" then scalars[sk] = v
+                    elseif sk == "lots" then
+                        for id, lots in pairs(v) do
+                            for _, lot in ipairs(type(lots) == "table" and lots or {}) do
+                                local Lx = put(pick(lot.char, lot.t), "ledger")
+                                Lx.lots = Lx.lots or {}
+                                Lx.lots[id] = Lx.lots[id] or {}
+                                table.insert(Lx.lots[id], lot)
+                            end
+                        end
+                    elseif sk == "carry" then
+                        for char, c in pairs(v) do
+                            local Lx = put(keyRS(char) or owner, "ledger")
+                            Lx.carry = Lx.carry or {}
+                            Lx.carry[char] = c
+                        end
+                    elseif sk == "seenMail" then
+                        scalars.seenMail = v -- (mail already counted: every ruleset knows, so none is counted twice)
+                    elseif #v > 0 or not next(v) then
+                        for _, x in ipairs(v) do
+                            local Lx = put(pick(x.char, x.t), "ledger")
+                            Lx[sk] = Lx[sk] or {}
+                            table.insert(Lx[sk], x)
+                        end
+                        put(owner, "ledger")[sk] = put(owner, "ledger")[sk] or {}
+                    else
+                        local Lx = put(owner, "ledger")
+                        Lx[sk] = v
+                    end
+                end
+                for rk in pairs(used) do
+                    local Lx = put(rk, "ledger")
+                    for sk, v in pairs(scalars) do
+                        if Lx[sk] == nil then Lx[sk] = (sk == "seenMail" and rk ~= owner) and copy1(v) or v end
+                    end
+                end
+            elseif PER_CHAR[k] then
+                for char, v in pairs(old) do put(keyRS(char) or owner, k)[char] = v end
+            elseif LISTS[k] then
+                for _, x in ipairs(old) do
+                    local t = type(x) == "table" and x
+                    table.insert(put(pick(t and (t.ch or t.char), t and t.t), k), x)
+                end
+            elseif BY_TIME[k] then
+                for key, v in pairs(old) do
+                    put(pick(nil, type(v) == "table" and v.t or v), k)[key] = v
+                end
+            else
+                own(owner)[k] = own(owner)[k] or old
+            end
+        end
+        -- the lifetime stats per item (no character in them): each other ruleset's share, from its own
+        -- trade log, comes off the mixed totals and is that ruleset's
+        local mixed = own(owner).itemStats
+        if type(mixed) == "table" and PriceHist.StatsOf then
+            for rk in pairs(used) do
+                local o = own(rk)
+                if rk ~= owner and type(o.ledger) == "table" and o.itemStats == nil then
+                    local theirs = PriceHist.StatsOf(o.ledger.entries)
+                    if theirs then
+                        o.itemStats = theirs
+                        for name, st in pairs(theirs) do
+                            local m = mixed[name]
+                            if type(m) == "table" then
+                                for f, v in pairs(st) do
+                                    if type(v) == "number" and type(m[f]) == "number" and f ~= "last" and f ~= "id" then m[f] = m[f] - v end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        DB.splitHint = nil
+        DB.ownSplit = true
+    end
+
+    -- records written outside any ruleset's storage (before it was known, or after it was put back):
+    -- into that ruleset's
+    local function Absorb(o, k, stray)
+        local cur = o[k]
+        if cur == nil then o[k] = stray return end
+        if type(cur) ~= "table" or type(stray) ~= "table" then return end
+        if LISTS[k] then
+            for _, x in ipairs(stray) do cur[#cur + 1] = x end
+            table.sort(cur, function(a, b) return (type(a) == "table" and a.t or 0) < (type(b) == "table" and b.t or 0) end)
+        elseif k ~= "ledger" then
+            for key, v in pairs(stray) do if cur[key] == nil then cur[key] = v end end
+        end
+    end
+
+    -- the records of ruleset rk in use (DB.ledger, DB.gold... are its own from now)
+    function O.Activate(rk)
+        if not rk or rk == "" or O.active == rk then return end
+        if O.active then O.StoreBack() end
+        -- a session that ended without putting them back (left in the saved file): back to theirs
+        if DB.ownActive then
+            local o = own(DB.ownActive)
+            for _, k in ipairs(O.KEYS) do
+                if DB[k] ~= nil then Absorb(o, k, DB[k]) DB[k] = nil end
+            end
+            DB.ownActive, O.savedStray = nil, nil
+        end
+        if not DB.ownSplit then O.Split(rk) end
+        local o = own(rk)
+        for _, k in ipairs(O.KEYS) do
+            local stray = DB[k]
+            if stray ~= nil then
+                -- left at the top after the last session put them back: that one's; else this one's
+                local from = (O.savedStray and O.savedStray[k] == stray and DB.ownLast) or rk
+                Absorb(own(from), k, stray)
+            end
+            DB[k] = o[k]
+            o[k] = nil
+        end
+        O.savedStray = nil
+        DB.ownActive, O.active = rk, rk
+        if O.Relink then pcall(O.Relink) end
+    end
+
+    -- put them back into their ruleset's storage (at logout, so the saved file has them once)
+    -- (temp: only for a moment, while merging another PC's - not the end of a session)
+    function O.StoreBack(temp)
+        local rk = O.active or DB.ownActive
+        if not rk then return end
+        local o = own(rk)
+        for _, k in ipairs(O.KEYS) do
+            if DB[k] ~= nil then o[k] = DB[k] end
+            DB[k] = nil
+        end
+        DB.ownActive, O.active = nil, nil
+        if not temp then DB.ownLast = rk end
+    end
+
+    -- at load, before anything is written: what's at the top level now came from the saved file
+    function O.NoteSaved()
+        if not DB.ownSplit then return end
+        O.savedStray = {}
+        for _, k in ipairs(O.KEYS) do if DB[k] ~= nil then O.savedStray[k] = DB[k] end end
+    end
+end
+
+-- is this record (a posting, a character...) from the ruleset you're on? Records from before rulesets
+-- were told apart count as yours, unless their character is known to be on another one.
+function PriceHist.SameRuleset(rs, key)
+    local here = PriceHist.Ruleset()
+    rs = rs or PriceHist.RulesetOf(key)
+    return not here or not rs or rs == here
+end
 CharName = function()
     local first = UnitName("player")
     if not first then return "?" end
@@ -4635,6 +4875,16 @@ local function BuildStatsFromLog()
     end
 end
 
+-- the stats a trade log adds up to (for the per-ruleset split: one ruleset's share of mixed totals)
+PriceHist.StatsOf = function(entries)
+    local keepS, keepL = DB.itemStats, ledger
+    DB.itemStats, ledger = {}, { entries = entries or {} }
+    local ok = pcall(BuildStatsFromLog)
+    local out = DB.itemStats
+    DB.itemStats, ledger = keepS, keepL
+    return ok and out or nil
+end
+
 StatsTooltip = function(tt, id, shift, standalone)
     if not DB.itemStats then return end
     local name = NameOf(id)
@@ -4907,6 +5157,7 @@ local function CommitPost(auctionID)
     if not p then return end
     p.t = time()
     p.auctionID = auctionID
+    p.rs = PriceHist.Ruleset()
     if Acq.CarryTake then pcall(Acq.CarryTake, p) end
     table.insert(ledger.posts, p)
     AddEntry({ kind = "post", id = p.id, name = p.name, qty = p.qty, unit = p.unit, ah = p.ah, deposit = p.deposit })
@@ -5683,6 +5934,13 @@ SetupLedger = function()
     ledger.entries = ledger.entries or {}
     ledger.lots = ledger.lots or {}
     ledger.posts = ledger.posts or {}
+    -- the ruleset became known only now (after login): its own trade log from here on
+    PriceHist.Own.Relink = function()
+        DB.ledger = DB.ledger or {}
+        ledger = DB.ledger
+        for _, k in ipairs({ "entries", "lots", "posts", "carry", "seenMail", "incoming" }) do ledger[k] = ledger[k] or {} end
+        DB.itemStats = DB.itemStats or {}
+    end
     if PrunePosts then PrunePosts() end
     ledger.carry = ledger.carry or {}
     ledger.seenMail = ledger.seenMail or {}
@@ -9272,15 +9530,16 @@ end
 local Housekeeping = {}
 do
     -- The realm name can be empty right at login; check again shortly after.
-    -- WoW Forever gives no realm name, but each ruleset (Normal, Roleplay...: separate servers with their
-    -- own auction houses) has its own realm ID - the number of the WTF\Account\...\93 folder. Its data is
-    -- kept apart under "#93" (it was all under "" before, every ruleset together).
+    -- WoW Forever gives no realm name, and its realm ID is the same on every ruleset (Normal, Roleplay...:
+    -- separate servers with their own auction houses; all characters in WTF\Account\...\93). The ruleset is
+    -- the server number in the character's ID ("Player-6952-0BBB51AD": 6952, Roleplay; 6941 Normal), so
+    -- each ruleset's data is kept apart under "#6952", "#6941"... (it was all under "" before).
     local function RealmName()
         local r = GetRealmName and GetRealmName() or ""
         if r == "" and GetNormalizedRealmName then r = GetNormalizedRealmName() or "" end
-        if r == "" and GetRealmID then
-            local ok, id = pcall(GetRealmID)
-            if ok and type(id) == "number" and id > 0 then r = "#" .. id end
+        if r == "" then
+            local rs = PriceHist.Ruleset()
+            if rs then r = "#" .. rs end
         end
         return r
     end
@@ -9434,6 +9693,7 @@ do
         local real = RealmName()
         if real == "" then return false end
         DB.realmKnown = true
+        PriceHist.Own.Activate(real)
         -- the old prices (blank name): asked once per ruleset which one they're from
         local old = DB.realms[""]
         if type(old) == "table" and next(old) and not DB.realmMoved and not (DB.realmAsked and DB.realmAsked[real]) then
@@ -9549,7 +9809,8 @@ do
         local me = CharName()
         DB.myChars = DB.myChars or {}
         local old = DB.myChars[me]
-        DB.myChars[me] = { f = UnitFactionGroup("player"), t = time(), full = PriceHist.FullName() or (old and old.full) }
+        DB.myChars[me] = { f = UnitFactionGroup("player"), t = time(), full = PriceHist.FullName() or (old and old.full),
+            rs = PriceHist.Ruleset() }
     end
 
     -- two or more of your characters with this first name (told apart by the game's character ID)?
@@ -9577,6 +9838,10 @@ do
         return name == First(key) and not SharedFirst(name)
     end
     MailHelper.IsMe = IsMe
+    -- one of your characters you can mail from here: same ruleset (no mail between rulesets)
+    local function Here(key, c)
+        return PriceHist.SameRuleset(type(c) == "table" and c.rs or nil, key)
+    end
 
     local function Recipients()
         Tidy()
@@ -9584,7 +9849,7 @@ do
         local faction = UnitFactionGroup("player")
         local list, seen = {}, {}
         for key, c in pairs(DB.myChars or {}) do
-            if key ~= myKey and not IsMe(key) and (type(c) ~= "table" or not c.f or c.f == faction) then
+            if key ~= myKey and not IsMe(key) and (type(c) ~= "table" or not c.f or c.f == faction) and Here(key, c) then
                 local full = MailName(key, c)
                 local r = full and DB.mailTo and DB.mailTo[full]
                 -- (no surname known: the first name goes in the To: box; the button says which one it is)
@@ -9821,12 +10086,13 @@ do
         name = Normalize(name)
         if not name or IsMe(name) then return nil end
         local first = First(name)
+        -- (one on another ruleset isn't yours here: that name on this ruleset is someone else)
         for key, c in pairs(DB.myChars or {}) do
-            if key == name or (type(c) == "table" and c.full == name) then return key end
+            if (key == name or (type(c) == "table" and c.full == name)) and Here(key, c) then return key end
         end
         if SharedFirst(first) then return nil end -- ("Storebror" alone: which one?)
-        for key in pairs(DB.myChars or {}) do
-            if First(Normalize(key)) == first then return key end
+        for key, c in pairs(DB.myChars or {}) do
+            if First(Normalize(key)) == first and Here(key, c) then return key end
         end
         return nil
     end
@@ -17549,7 +17815,7 @@ end
 
 ----------------------------------------------------------------------
 -- Undercut alerts: when a scan or a search shows a lower price than one of your auctions (on any
--- of your characters, on that AH), a chat line says so - once per new lower price.
+-- of your characters on this ruleset, on that AH), a chat line says so - once per new lower price.
 ----------------------------------------------------------------------
 do
     local MAX_AGE = 49 * 3600 -- older postings have ended (sold or expired) even if no mail said so yet
@@ -17562,7 +17828,8 @@ do
         local mine = {} -- id -> { min = your lowest price, posts = {...} }
         for _, p in ipairs(led.posts) do
             if p.ah == kind and p.id and p.unit and (not onlyID or p.id == onlyID)
-                and (p.qty or 1) > 0 and now - (p.t or 0) < MAX_AGE then
+                and (p.qty or 1) > 0 and now - (p.t or 0) < MAX_AGE
+                and PriceHist.SameRuleset(p.rs, p.char) then -- (another ruleset's AH is another market)
                 local x = mine[p.id]
                 if not x then x = { min = math.huge, posts = {} } mine[p.id] = x end
                 x.min = min(x.min, floor(p.unit + 0.5))
@@ -17817,8 +18084,6 @@ do
         Fill(DB.sellp, R.sellp)
         DB.depRates = DB.depRates or {}
         Fill(DB.depRates, R.depRates)
-        DB.mailTo = DB.mailTo or {}
-        Fill(DB.mailTo, R.mailTo)
         DB.myChars = DB.myChars or {}
         Fill(DB.myChars, R.myChars)
         for id, v in pairs(R.vendor or {}) do
@@ -17848,6 +18113,38 @@ do
                 if type(str) == "string" and #str > #(DB.spots[npc] or "") then DB.spots[npc] = str end
             end
         end
+        -- the full-scan cooldown is per account: either PC's scan counts
+        DB.lastReplicate = max(DB.lastReplicate or 0, R.lastReplicate or 0)
+        DB.lastReplicateAsk = max(DB.lastReplicateAsk or 0, R.lastReplicateAsk or 0)
+        -- each ruleset's own records into that ruleset's own (from an older version, where they weren't
+        -- kept per ruleset: into the ones in use, as before)
+        local O = PriceHist.Own
+        local added, took = 0, {}
+        local function acc(a, tk)
+            added = added + (a or 0)
+            for _, x in ipairs(tk or {}) do took[#took + 1] = x end
+        end
+        for rn, rr in pairs(R.realms or {}) do
+            if rn ~= "" and type(rr) == "table" and type(rr.own) == "table" then
+                if not DB.ownSplit then
+                    local here = Housekeeping.RealmName()
+                    O.Split(here ~= "" and here or rn)
+                end
+                local was = O.active
+                O.Activate(rn)
+                acc(Sync.MergeOwn(rr.own, src, t, selfName))
+                if was then O.Activate(was) else O.StoreBack(true) end
+            end
+        end
+        if R.ledger or R.gold or R.flipLog or R.mailTo or R.itemStats then acc(Sync.MergeOwn(R, src, t, selfName)) end
+        DB.peerGen = (DB.peerGen or 0) + 1
+        return added, took
+    end
+
+    -- one ruleset's own records from another PC (R: that ruleset's records there) into the ones in use
+    function Sync.MergeOwn(R, src, t, selfName)
+        DB.mailTo = DB.mailTo or {}
+        Fill(DB.mailTo, R.mailTo)
         -- favourites: the newer change wins, removals included
         if type(R.favs) == "table" or type(R.favGone) == "table" then
             DB.favs, DB.favGone = DB.favs or {}, DB.favGone or {}
@@ -17897,9 +18194,6 @@ do
                 if type(o) == "table" and (not l or (o.n or 0) > (l.n or 0)) then DB.flipOld[id] = copy(o) end
             end
         end
-        -- the full-scan cooldown is per account: either PC's scan counts
-        DB.lastReplicate = max(DB.lastReplicate or 0, R.lastReplicate or 0)
-        DB.lastReplicateAsk = max(DB.lastReplicateAsk or 0, R.lastReplicateAsk or 0)
         if R.scanLog then
             DB.scanLog = DB.scanLog or {}
             local have = {}
@@ -17924,7 +18218,6 @@ do
                 DB.peerStats[other] = copy(ps)
             end
         end
-        DB.peerGen = (DB.peerGen or 0) + 1
         return added or 0, took or {}
     end
 
@@ -18046,7 +18339,7 @@ do
     end
     local function dec(s) return s and tonumber(s, 36) end
 
-    -- the ruleset this character plays on (Housekeeping.RealmName: "#93" on WoW Forever)
+    -- the ruleset this character plays on (Housekeeping.RealmName: "#6952" on WoW Forever)
     local function Ruleset() return Housekeeping.RealmName() or "" end
     local function RulesetText(r)
         if not r or r == "" then return "unknown" end
@@ -18941,8 +19234,12 @@ ev:SetScript("OnEvent", function(_, event, ...)
         if DB.settings.vendorPanel == nil then DB.settings.vendorPanel = true end
         if DB.settings.depthCap == nil then DB.settings.depthCap = true end
         DB.settings.maxRatio = DB.settings.maxRatio or { [0] = 3, [1] = 3, [2] = 3, [3] = 10 } -- epic+: no limit
+        pcall(PriceHist.Own.NoteSaved)
         local okSync, errSync = pcall(Sync.Run)
-        if not okSync then Sync.err = tostring(errSync) end                        -- vendor buy prices, shared across realms
+        if not okSync then Sync.err = tostring(errSync) end
+        -- this ruleset's own records in use from the start (the character's ID is known by now)
+        local rk = Housekeeping.RealmName()
+        if rk ~= "" then PriceHist.Own.Activate(rk) end                        -- vendor buy prices, shared across realms
     elseif event == "PLAYER_LOGIN" then
         DB.charSeen = DB.charSeen or {}
         DB.charSeen[CharName()] = time()
@@ -18975,6 +19272,16 @@ ev:SetScript("OnEvent", function(_, event, ...)
             end
             DB.histVersion = 2
             Print("Price history restarted with a fairer typical price (it builds up again from today).")
+        end
+        -- one-off: undercut alerts counted another ruleset's prices against your auctions (Gray Dye on
+        -- Normal "undercut" by Roleplay's), so the lowest price each was already alerted at is forgotten;
+        -- postings are marked with their ruleset (by their character) from now on
+        if not DB.fixUndercutRS and DB.ledger and DB.ledger.posts then
+            for _, p in ipairs(DB.ledger.posts) do
+                p.undercutAt = nil
+                p.rs = p.rs or PriceHist.RulesetOf(p.char)
+            end
+            DB.fixUndercutRS = true
         end
         if not DB.fixIncomingCut and DB.ledger and DB.ledger.incoming then
             local n = 0
@@ -19189,6 +19496,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
         end)
     elseif event == "PLAYER_LOGOUT" then
         if DB then DB.charSeen = DB.charSeen or {} DB.charSeen[CharName()] = time() end
+        -- (last: each ruleset's records back into its own storage, so they're saved there)
+        if DB then pcall(PriceHist.Own.StoreBack) end
     elseif event == "AUCTION_HOUSE_CLOSED" then
         if Queue.Closed then pcall(Queue.Closed) end
         if scanState == "processing" and scanInfo.mode == "full" then
