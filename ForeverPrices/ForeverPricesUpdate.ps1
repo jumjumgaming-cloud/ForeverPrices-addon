@@ -3,7 +3,7 @@
 #   https://github.com/jumjumgaming-cloud/ForeverPrices-addon
 # It only downloads: version.txt (the newest version's name) and, when that changed, the zip.
 # Your prices and history are not in this folder (they're in WTF\...\SavedVariables): never touched.
-param([switch]$Quiet)
+param([switch]$Quiet, [switch]$Register)
 $ErrorActionPreference = 'Stop'
 $Addon = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Base  = 'https://raw.githubusercontent.com/jumjumgaming-cloud/ForeverPrices-addon/main'
@@ -19,20 +19,66 @@ function Say([string]$m) {
 # update is available" message says /reload, else to run the update. An hourly task from an older version
 # of this file becomes every 15 minutes.
 $Task = 'ForeverPrices auto-update'
+$Marker = Join-Path $Addon 'autoupdate15.txt'
+# The Windows task: every 15 minutes while you're logged in (it stays through restarts), also on a laptop
+# on battery, and a check missed while the PC was off runs right after you log in. No admin needed.
+function Register-Auto {
+    $vbs = Join-Path $Addon 'ForeverPricesUpdate.vbs'
+    $arg = [Security.SecurityElement]::Escape('"' + $vbs + '"')
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>ForeverPrices: checks for a new version (github.com/jumjumgaming-cloud/ForeverPrices-addon). Turn off: "Turn off auto-update.bat" in the addon folder.</Description></RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition><Interval>PT15M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>wscript.exe</Command><Arguments>$arg</Arguments></Exec>
+  </Actions>
+</Task>
+"@
+    $file = Join-Path $env:TEMP 'ForeverPricesTask.xml'
+    [IO.File]::WriteAllText($file, $xml, [Text.Encoding]::Unicode)
+    $null = schtasks /Create /F /TN $Task /XML $file 2>$null
+    $ok = ($LASTEXITCODE -eq 0)
+    Remove-Item $file -Force -ErrorAction SilentlyContinue
+    if (-not $ok) {
+        # (the plain way, if this Windows won't take the settings above)
+        $null = schtasks /Create /F /SC MINUTE /MO 15 /TN $Task /TR "wscript.exe `"$vbs`"" 2>$null
+        $ok = ($LASTEXITCODE -eq 0)
+    }
+    if ($ok) { Set-Content -Path $Marker -Value '2' }
+    return $ok
+}
 function Set-AutoFlag {
     $null = schtasks /Query /TN $Task 2>$null
     $on = ($LASTEXITCODE -eq 0)
-    if ($on -and -not (Test-Path (Join-Path $Addon 'autoupdate15.txt'))) {
-        $vbs = Join-Path $Addon 'ForeverPricesUpdate.vbs'
-        $null = schtasks /Create /F /SC MINUTE /MO 15 /TN $Task /TR "wscript.exe `"$vbs`"" 2>$null
-        if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $Addon 'autoupdate15.txt') -Value 'every 15 minutes' }
-    }
+    # a task from an older version (hourly, or plugged-in only): made again with the settings above
+    if ($on -and ((-not (Test-Path $Marker)) -or ((Get-Content $Marker -Raw).Trim() -ne '2'))) { $null = Register-Auto }
     $vf = Join-Path $Addon 'Version.lua'
     if (-not (Test-Path $vf)) { return }
     $lines = @(Get-Content $vf | Where-Object { $_ -notmatch '^ForeverPricesBuild\.auto' })
     if ($on) { $lines += 'ForeverPricesBuild.auto = 15' }
     $text = ($lines -join "`r`n") + "`r`n"
     if ($text -ne ((Get-Content $vf -Raw) -replace "`r?`n", "`r`n")) { Set-Content -Path $vf -Value $text -NoNewline -Encoding ASCII }
+}
+
+if ($Register) {
+    if (Register-Auto) { Write-Host 'Auto-update is on: ForeverPrices checks for a new version every 15 minutes (it keeps doing that after a restart).' }
+    else { Write-Host 'Could not set up the automatic check. You can still update by double-clicking "Update ForeverPrices.bat".' }
 }
 
 try {

@@ -61,16 +61,9 @@ try {
         Get-ChildItem -Path $Src -File | ForEach-Object { Copy-Item -Path $_.FullName -Destination (Join-Path $target $_.Name) -Force }
         Write-Host "Installed in $target"
     }
-    # auto-update: every 15 minutes while you're logged in to Windows (hidden)
-    $vbs = Join-Path $target 'ForeverPricesUpdate.vbs'
-    $null = schtasks /Create /F /SC MINUTE /MO 15 /TN 'ForeverPrices auto-update' /TR "wscript.exe `"$vbs`"" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        Set-Content -Path (Join-Path $target 'autoupdate15.txt') -Value 'every 15 minutes'
-        Write-Host 'Auto-update is on: new versions install by themselves, and the game tells you in chat to type /reload.'
-    } else {
-        Write-Host 'Auto-update could not be turned on - double-click "Update ForeverPrices.bat" in that folder now and then.'
-    }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target 'ForeverPricesUpdate.ps1')
+    # auto-update: every 15 minutes while you're logged in to Windows (hidden; it stays through restarts),
+    # and a first check now
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target 'ForeverPricesUpdate.ps1') -Register
     Write-Host ''
     Write-Host 'Done! Start WoW (or type /reload if it is running). In the character screen, under AddOns, ForeverPrices should be ticked.'
 } catch {
