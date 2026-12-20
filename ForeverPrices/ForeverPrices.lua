@@ -852,7 +852,25 @@ local scanInfo = {}         -- the running scan (mode, start time) and a watch f
 -- one it sends nothing back for (your Dec 17 log: six requests in 7 minutes got nothing, and the
 -- next one worked 16 minutes after the last of them).
 function scanInfo.FullWait()
-    return max(DB.lastReplicate or 0, DB.lastReplicateAsk or 0) + FULL_SCAN_COOLDOWN - time()
+    local c = scanInfo.Clock()
+    return max(c.last or 0, c.ask or 0) + FULL_SCAN_COOLDOWN - time()
+end
+-- That 15-minute clock, per ruleset: each one is its own server (a scan on Normal doesn't make Roleplay
+-- wait). Kept with the ruleset's prices; it started from the old one for the whole account.
+function scanInfo.Clock()
+    local c = realmDB and realmDB.scanClock
+    if type(c) ~= "table" then
+        c = { last = DB.lastReplicate, ask = DB.lastReplicateAsk }
+        if realmDB then realmDB.scanClock = c end
+    end
+    return c
+end
+-- the ruleset isn't known yet (the first seconds after login): no scans, nothing recorded
+function scanInfo.NoRealm()
+    if realmDB and realmDB.limbo then
+        Print("ForeverPrices doesn't know your ruleset yet (it takes a few seconds after logging in) - try again in a moment.")
+        return true
+    end
 end
 
 local function UpdateAHLabel()
@@ -926,8 +944,9 @@ local function EndScan(ok, msg, quiet)
         wait = scanInfo.mode == "full" and scanInfo.waited or nil, other = scanInfo.other, closed = scanInfo.closed })
     -- the server sent data for this request, so its 15 min cooldown runs from the request even though
     -- the scan didn't finish (e.g. the AH was closed): show that cooldown instead of letting you ask in vain
-    if not ok and scanInfo.mode == "full" and (scanInfo.maxN or 0) > (scanInfo.base or 0) and DB.lastReplicateAsk then
-        DB.lastReplicate = max(DB.lastReplicate or 0, DB.lastReplicateAsk)
+    local clock = scanInfo.Clock()
+    if not ok and scanInfo.mode == "full" and (scanInfo.maxN or 0) > (scanInfo.base or 0) and clock.ask then
+        clock.last = max(clock.last or 0, clock.ask)
     end
     scanInfo.rep, scanInfo.maxN, scanInfo.base, scanInfo.drops, scanInfo.sends, scanInfo.thr = nil, nil, nil, nil, nil, nil
     scanInfo.waited, scanInfo.other, scanInfo.closed = nil, nil, nil
@@ -1015,7 +1034,7 @@ local function ProcessReplicate(token)
     if token ~= scanToken or scanState ~= "waiting" then return end
     scanState = "processing"
     scanInfo.waited = scanInfo.sentAt and floor(GetTime() - scanInfo.sentAt) or nil
-    DB.lastReplicate = time() -- the game only starts its 15 min cooldown on a successful scan
+    scanInfo.Clock().last = time()
     local total = C_AuctionHouse.GetNumReplicateItems() or 0
     if total == 0 then
         EndScan(false, "the server returned 0 auctions. Try again when the 15 min cooldown is over.")
@@ -1091,6 +1110,7 @@ end
 
 local function StartFullScan()
     if not currentAH then Print("Open an auction house first.") return end
+    if scanInfo.NoRealm() then return end
     if scanState == "browsing" and scanInfo.auto and not scanInfo.autoStarting then EndScan(false, "replaced by your scan", true) end -- yours goes first
     if scanState then Print("A scan is already running.") return end
     local cd = scanInfo.FullWait()
@@ -1112,7 +1132,7 @@ local function StartFullScan()
         if token ~= scanToken then return false end
         local ok, err = pcall(C_AuctionHouse.ReplicateItems)
         if not ok then EndScan(false, "could not start the scan: " .. tostring(err)) return false end
-        DB.lastReplicateAsk = time()
+        scanInfo.Clock().ask = time()
         scanInfo.sends = (scanInfo.sends or 0) + 1
         scanInfo.sentAt = GetTime()
         return true
@@ -1254,6 +1274,7 @@ end
 
 local function StartQuickScan()
     if not currentAH then Print("Open an auction house first.") return end
+    if scanInfo.NoRealm() then return end
     if scanState == "browsing" and scanInfo.auto and not scanInfo.autoStarting then EndScan(false, "replaced by your scan", true) end -- yours goes first
     if scanState then Print("A scan is already running.") return end
     if not C_AuctionHouse.SendBrowseQuery then Print("Quick scan is not available in this game version.") return end
@@ -9342,14 +9363,84 @@ do
         return fixed
     end
 
+    -- The prices saved before rulesets were told apart (under the blank name) don't say which ruleset they
+    -- came from - so ask, once: from the one you're on now? Yes: they join its prices. No: they wait for
+    -- another ruleset you log into (asked there too). Until then this ruleset starts fresh.
+    function Housekeeping.TakeOld(real)
+        local old = DB.realms[""]
+        if type(old) ~= "table" then return end
+        local r = DB.realms[real] or {}
+        DB.realms[real] = r
+        for k, m in pairs(old) do
+            if type(m) == "table" and type(m.items) == "table" then
+                if type(r[k]) == "table" and type(r[k].items) == "table" and Sync.MergeMarket then
+                    Sync.MergeMarket(r[k], m)
+                else
+                    r[k] = m
+                end
+            end
+        end
+        r.scanClock = r.scanClock or { last = DB.lastReplicate, ask = DB.lastReplicateAsk }
+        if DB.valHist and not r.valHist then r.valHist, r.valHistH, DB.valHist, DB.valHistH = DB.valHist, DB.valHistH, nil, nil end
+        DB.realms[""] = nil
+        DB.realmMoved = real
+        Drops.memo = {}
+        Flip.topCache = nil
+    end
+    function Housekeeping.AskOld(real)
+        local f = Housekeeping.askFrame
+        if not f then
+            f = CreateFrame("Frame", "ForeverPricesRulesetAsk", UIParent, "BackdropTemplate")
+            f:SetSize(480, 250)
+            f:SetPoint("CENTER", 0, 120)
+            f:SetFrameStrata("DIALOG")
+            f:SetBackdrop({ bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+                tile = true, tileSize = 32, edgeSize = 32, insets = { left = 11, right = 12, top = 12, bottom = 11 } })
+            f:EnableMouse(true)
+            f.text = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+            f.text:SetPoint("TOP", 0, -24)
+            f.text:SetWidth(430)
+            local function btn(label, x, fn)
+                local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+                b:SetSize(190, 34)
+                b:SetText(label)
+                local fs = b.GetFontString and b:GetFontString()
+                if type(fs) == "table" and fs.SetFontObject then fs:SetFontObject(GameFontNormalLarge or GameFontNormal) end
+                b:SetPoint("BOTTOM", x, 20)
+                b:SetScript("OnClick", fn)
+                return b
+            end
+            f.yes = btn("Yes, this one", -100, function()
+                f:Hide()
+                Housekeeping.TakeOld(f.real)
+                Print("Your saved prices now belong to this ruleset (" .. f.real:gsub("^#", "") .. "). Each ruleset keeps its own from now on.")
+            end)
+            f.no = btn("No, another one", 100, function()
+                f:Hide()
+                DB.realmAsked = DB.realmAsked or {}
+                DB.realmAsked[f.real] = true
+                Print("Kept aside: your saved prices will be offered to the next ruleset you play on. This one (" .. f.real:gsub("^#", "") .. ") starts fresh.")
+            end)
+            if Flip.UIScale then f:SetScale(Flip.UIScale()) end
+            Housekeeping.askFrame = f
+        end
+        f.real = real
+        f.text:SetText(format("|cffffd100ForeverPrices now keeps prices apart for each ruleset|r\n(each ruleset has its own auction houses).\n\nAre the prices you've saved so far from the ruleset you're playing on now (%s)?\n\n|cffaaaaaaIf you've only ever played one ruleset: Yes.|r",
+            real:gsub("^#", "")))
+        f:Show()
+    end
+
     function Housekeeping.FixRealm()
         local real = RealmName()
         if real == "" then return false end
-        if DB.realms[""] and not DB.realms[real] then
-            DB.realms[real] = DB.realms[""]
-            DB.realms[""] = nil
-            Print(real:find("^#") and ("Your saved prices now belong to your ruleset (" .. real:sub(2) .. "): each ruleset has its own auction houses, so their prices are kept apart.")
-                or ("Moved saved prices to realm \"" .. real .. "\"."))
+        DB.realmKnown = true
+        -- the old prices (blank name): asked once per ruleset which one they're from
+        local old = DB.realms[""]
+        if type(old) == "table" and next(old) and not DB.realmMoved and not (DB.realmAsked and DB.realmAsked[real]) then
+            DB.realms[real] = DB.realms[real] or {}
+            realmDB = DB.realms[real]
+            C_Timer.After(3, function() Housekeeping.AskOld(real) end)
+            return true
         end
         DB.realms[real] = DB.realms[real] or {}
         realmDB = DB.realms[real]
@@ -13331,9 +13422,11 @@ do
     -- (hex). Only drops the AH values (vendor-priced ones never move). Done a slice at a time.
     function Drops.RecordValues()
         local hour = floor(time() / 3600)
-        if DB.valHistH == hour or Drops.recording then return end
-        DB.valHistH = hour
-        DB.valHist = DB.valHist or {}
+        -- (per ruleset, with its prices: what a drop is worth depends on that server's auction houses)
+        if realmDB.limbo or realmDB.valHistH == hour or Drops.recording then return end
+        realmDB.valHistH = hour
+        realmDB.valHist = realmDB.valHist or {}
+        local VH = realmDB.valHist
         local ids = {}
         for _, kind in ipairs({ "Faction", "Neutral" }) do
             for id in pairs(Market(kind).items or {}) do
@@ -13349,7 +13442,7 @@ do
                 local id = ids[i]
                 if not id then Drops.recording = nil return end
                 local v, where = Drops.UnitValue(id)
-                local str = DB.valHist[id]
+                local str = VH[id]
                 if v and v > 0 and (where ~= "vendor" or str) then
                     local pts = {}
                     for pt in (str or ""):gmatch("[^;]+") do
@@ -13357,7 +13450,7 @@ do
                         if h and h > hour - 40 and h < hour then pts[#pts + 1] = pt end
                     end
                     pts[#pts + 1] = format("%x:%x", hour, floor(v + 0.5))
-                    DB.valHist[id] = table.concat(pts, ";")
+                    VH[id] = table.concat(pts, ";")
                 end
             end
             C_Timer.After(0, Slice)
@@ -13372,7 +13465,7 @@ do
     end
     -- the drop's value a day ago: the middle of what it was worth 20-36 hours ago
     function Drops.ValueAgo(id, now)
-        local str = DB.valHist and DB.valHist[id]
+        local str = realmDB and realmDB.valHist and realmDB.valHist[id]
         if not str then return nil end
         local vals = {}
         for h, v in str:gmatch("(%x+):(%x+)") do
@@ -17610,6 +17703,8 @@ do
         return format("%s|%s|%s|%s|%s|%s", e.kind or "", e.t or 0, e.id or e.name or "", e.qty or "", e.char or "", e.total or e.unit or "")
     end
 
+    Sync.MergeMarket = MergeMarket
+
     local function MergeLedger(R)
         local RL = R.ledger
         if type(RL) ~= "table" then return end
@@ -17697,6 +17792,12 @@ do
             if rn ~= "" and not DB.realms[rn] and DB.realms[""] and not next(DB.realms, next(DB.realms)) then rn = "" end
             if type(rr) == "table" then
                 DB.realms[rn] = DB.realms[rn] or {}
+                if type(rr.scanClock) == "table" then
+                    local c = DB.realms[rn].scanClock or {}
+                    DB.realms[rn].scanClock = c
+                    c.last = max(c.last or 0, tonumber(rr.scanClock.last) or 0)
+                    c.ask = max(c.ask or 0, tonumber(rr.scanClock.ask) or 0)
+                end
                 for k, m in pairs(rr) do
                     if type(m) == "table" and type(m.items) == "table" then
                         DB.realms[rn][k] = DB.realms[rn][k] or { items = {} }
@@ -18480,6 +18581,11 @@ do
 
     function Share.Accept()
         if not asked then return end
+        if realmDB and realmDB.limbo then
+            Print("ForeverPrices doesn't know your ruleset yet - sharing declined; ask them to try again in a moment.")
+            Share.Decline()
+            return
+        end
         local from = asked.from
         -- the receiving side remembers its latest scan per AH now: their prices and sales count only after it
         local cutoffs = {}
@@ -18634,7 +18740,7 @@ do
         if out then return "sending" elseif waiting then return "waiting" elseif inc then return "receiving" elseif asked then return "asked" end
         return "idle"
     end
-    if ForeverPricesDebug then ForeverPricesDebug.Share = Share end
+    if ForeverPricesDebug then ForeverPricesDebug.Share = Share ForeverPricesDebug.RealmDB = function() return realmDB end ForeverPricesDebug.Housekeeping = Housekeeping end
     Share.Enc, Share.Dec, Share.Checksum, Share.SerVal, Share.DeVal = enc, dec, Checksum, SerVal, DeVal
 end
 
@@ -18718,10 +18824,21 @@ ev:SetScript("OnEvent", function(_, event, ...)
         C_Timer.After(3, function() pcall(Sync.Report) end)
         MailHelper.NoteMe()
         if not Housekeeping.FixRealm() then
-            -- realm name not known yet: keep using the old (empty) key for now, retry in a few seconds
-            DB.realms[""] = DB.realms[""] or {}
-            realmDB = DB.realms[""]
-            C_Timer.After(5, function() Housekeeping.FixRealm() end)
+            if DB.realmKnown then
+                -- this client names its ruleset, just not yet: nothing is kept until it does (no scan or
+                -- price of one ruleset can end up in another's)
+                realmDB = { limbo = true }
+            else
+                -- (a client that never names it: everything under the blank name, as before)
+                DB.realms[""] = DB.realms[""] or {}
+                realmDB = DB.realms[""]
+            end
+            local tries = 0
+            local function retry()
+                tries = tries + 1
+                if not Housekeeping.FixRealm() and tries < 30 then C_Timer.After(2, retry) end
+            end
+            C_Timer.After(2, retry)
         end
         if time() - (DB.lastPrune or 0) > 86400 then Housekeeping.Prune() end
         -- price history v2 (daily median, even smoothing): the old one was biased low, start it fresh
