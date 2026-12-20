@@ -1487,7 +1487,7 @@ local function ScanMerchant()
             local each = price / max(stack or 1, 1)
             local old = DB.vendor[itemID]
             local pc = (old and old.pc) or {}
-            pc[UnitName("player") or "?"] = each
+            pc[PriceHist.Me and PriceHist.Me() or UnitName("player") or "?"] = each
             DB.vendor[itemID] = {
                 p = each,                                  -- per single item, for the character logged in
                 pc = pc,                                   -- per character
@@ -4079,8 +4079,79 @@ SignedCoins = function(c)
     return (c >= 0 and "|cff00ff00+|r" or "|cffff5555-|r") .. CoinText(math.abs(c), 3, 0)
 end
 
+-- Who is logged in. WoW Forever names have a surname, but the game gives only the first name, so two
+-- of your characters can share it: Storebror Banksson, Storebror Mindrend and Storebror Hammerhoof
+-- were all "Storebror" - one character to the addon, its gold overwritten by whichever logged in.
+-- A character keeps its first name as its name here, unless another of your characters (another one by
+-- the game's character ID) has the same first name: then each of those goes by its full name, or by
+-- first name and class while the surname isn't known yet.
+function PriceHist.FullName()
+    local first = UnitName("player")
+    if not first then return nil end
+    local pat = "^" .. first:gsub("(%W)", "%%%1") .. " (%a[%a'%-]*)$"
+    local shown = _G.PlayerName and type(PlayerName.GetText) == "function" and PlayerName:GetText()
+    for _, c in ipairs({ shown, UnitPVPName and UnitPVPName("player"), GetUnitName and GetUnitName("player", false) }) do
+        local sur = type(c) == "string" and c:match(pat)
+        if sur then return first .. " " .. sur end
+    end
+end
+function PriceHist.CharKey(first, guid)
+    DB.chars = DB.chars or {}
+    local rec = DB.chars[guid] or {}
+    DB.chars[guid] = rec
+    rec.first, rec.t = first, time()
+    rec.full = PriceHist.FullName() or rec.full
+    rec.class = (UnitClass and select(2, UnitClass("player"))) or rec.class
+    local same = {}
+    for g, r in pairs(DB.chars) do if r.first == first then same[#same + 1] = g end end
+    if #same < 2 then rec.key = rec.key or first return rec.key end
+    -- shared first name: each by its full name (or "Storebror (Paladin)" until the surname is known)
+    local used = {}
+    for _, g in ipairs(same) do
+        local r = DB.chars[g]
+        if r.key and r.key ~= first then used[r.key] = g end
+    end
+    for _, g in ipairs(same) do
+        local r = DB.chars[g]
+        -- (a stand-in name "Storebror (Paladin)" turns into the full name once that's known)
+        local stand = r.key and r.key:find("(", 1, true)
+        if not r.key or r.key == first or (stand and r.full and not used[r.full]) then
+            local cls = r.class and (r.class:sub(1, 1) .. r.class:sub(2):lower())
+            local k = r.full or (first .. " (" .. (cls or "?") .. ")")
+            if used[k] and used[k] ~= g then k = first .. " (" .. g:sub(-6) .. ")" end
+            used[k] = g
+            -- its records come along (gold, gold history, mail list) from the name it had
+            local old = r.key
+            if old and old ~= k then
+                for _, t in ipairs({ "gold", "goldLog", "goldSession", "myChars" }) do
+                    local tab = DB[t]
+                    if type(tab) == "table" and tab[old] ~= nil then tab[k] = tab[k] or tab[old] tab[old] = nil end
+                end
+                if old ~= first and PriceHist.charKey == old then PriceHist.charKey = k end
+            end
+            r.key = k
+        end
+    end
+    -- the mixed record from before (several characters as one): out of the gold list
+    if DB.gold then DB.gold[first] = nil end
+    return rec.key
+end
+PriceHist.Me = function() return CharName() end
 CharName = function()
-    return UnitName("player") or "?"
+    local first = UnitName("player")
+    if not first then return "?" end
+    local cached = PriceHist.charKey
+    if cached then
+        -- a stand-in name ("Storebror (Paladin)"): the full name may show up a moment after login
+        if not cached:find("(", 1, true) or time() - (PriceHist.fullCheck or 0) < 10 then return cached end
+        PriceHist.fullCheck = time()
+        if not PriceHist.FullName() then return cached end
+    end
+    local guid = UnitGUID and UnitGUID("player")
+    if not guid or not DB or not DB.settings then return first end
+    local ok, key = pcall(PriceHist.CharKey, first, guid)
+    if ok and key then PriceHist.charKey = key return key end
+    return first
 end
 
 AddEntry = function(e)
@@ -9357,32 +9428,61 @@ do
         DB.mailToV2 = true
     end
 
-    -- remember this character, so your alts show up when mailing from another one
+    -- remember this character, so your alts show up when mailing from another one. Kept by the addon's
+    -- name for it (CharName: the first name, or the full name when two of yours share the first name).
     function MailHelper.NoteMe()
-        local me = UnitName("player")
-        if not me then return end
+        if not UnitName("player") then return end
+        local me = CharName()
         DB.myChars = DB.myChars or {}
-        DB.myChars[me] = { f = UnitFactionGroup("player"), t = time() }
+        local old = DB.myChars[me]
+        DB.myChars[me] = { f = UnitFactionGroup("player"), t = time(), full = PriceHist.FullName() or (old and old.full) }
     end
+
+    -- two or more of your characters with this first name (told apart by the game's character ID)?
+    local function SharedFirst(first)
+        local n = 0
+        for _, r in pairs(DB.chars or {}) do if r.first == first then n = n + 1 end end
+        return n > 1
+    end
+    -- the name to mail one of your characters with: its full name, if known
+    local function MailName(key, c)
+        if type(c) == "table" and c.full then return c.full end
+        if IsFull(key) and not key:find("(", 1, true) then return key end
+        if SharedFirst(First(key)) then return nil end -- (learning it from your mail can't tell them apart)
+        return FullNameOf(First(key))
+    end
+    -- is this name (typed, "Storebror Mindrend" or "Storebror") the character you're on?
+    local function IsMe(name)
+        name = Normalize(name)
+        if not name then return false end
+        local key = CharName()
+        local c = DB.myChars and DB.myChars[key]
+        local full = (type(c) == "table" and c.full) or PriceHist.FullName()
+        if full and name == full then return true end
+        if IsFull(name) then return name == key end
+        return name == First(key) and not SharedFirst(name)
+    end
+    MailHelper.IsMe = IsMe
 
     local function Recipients()
         Tidy()
-        local me = First(Normalize(UnitName("player")))
+        local myKey = CharName()
         local faction = UnitFactionGroup("player")
         local list, seen = {}, {}
-        for first, c in pairs(DB.myChars or {}) do
-            first = First(Normalize(first))
-            if first and first ~= me and (not c.f or c.f == faction) then
-                local full = FullNameOf(first)
+        for key, c in pairs(DB.myChars or {}) do
+            if key ~= myKey and not IsMe(key) and (type(c) ~= "table" or not c.f or c.f == faction) then
+                local full = MailName(key, c)
                 local r = full and DB.mailTo and DB.mailTo[full]
-                list[#list + 1] = { name = full or first, alt = true, partial = not full, n = (r and r.n) or 0 }
-                seen[full or first] = true
+                -- (no surname known: the first name goes in the To: box; the button says which one it is)
+                list[#list + 1] = { name = full or First(key), label = (not full and key ~= First(key)) and key or nil,
+                    alt = true, partial = not full, n = (r and r.n) or 0 }
+                seen[full or key] = true
             end
         end
-        table.sort(list, function(a, b) return a.name < b.name end)
+        table.sort(list, function(a, b) return (a.label or a.name) < (b.label or b.name) end)
         local others = {}
         for name, r in pairs(DB.mailTo or {}) do
-            if not seen[name] and First(name) ~= me and not r.hidden and IsFull(name) then
+            if not seen[name] and not IsMe(name) and not r.hidden and IsFull(name) then
                 others[#others + 1] = { name = name, n = r.n or 0, t = r.t or 0 }
             end
         end
@@ -9601,16 +9701,27 @@ do
     end
 
     -- is the To: box one of your own characters?
-    local function ToIsMine()
-        local to = SendMailNameEditBox and Normalize(SendMailNameEditBox:GetText())
-        if not to then return false end
-        local me = First(Normalize(UnitName("player")))
-        local first = First(to)
-        if first == me then return false end
-        for name in pairs(DB.myChars or {}) do
-            if First(Normalize(name)) == first then return true end
+    -- the one of your characters this name is ("Storebror Mindrend", or a first name only you use);
+    -- the key it's kept by, or nil
+    local function MyCharFor(name)
+        name = Normalize(name)
+        if not name or IsMe(name) then return nil end
+        local first = First(name)
+        for key, c in pairs(DB.myChars or {}) do
+            if key == name or (type(c) == "table" and c.full == name) then return key end
         end
-        return false
+        if SharedFirst(first) then return nil end -- ("Storebror" alone: which one?)
+        for key in pairs(DB.myChars or {}) do
+            if First(Normalize(key)) == first then return key end
+        end
+        return nil
+    end
+    MailHelper.MyCharFor = MyCharFor
+
+    -- is the To: box one of your own characters?
+    local function ToIsMine()
+        local to = SendMailNameEditBox and SendMailNameEditBox:GetText()
+        return MyCharFor(to) ~= nil
     end
 
     local function Create()
@@ -9762,7 +9873,7 @@ do
                 local r = list[i]
                 if r then
                     b.name, b.alt, b.n, b.partial = r.name, r.alt, r.n, r.partial
-                    b.text:SetText((r.alt and "|cff80c0ff" or "|cffffffff") .. r.name .. "|r" ..
+                    b.text:SetText((r.alt and "|cff80c0ff" or "|cffffffff") .. (r.label or r.name) .. "|r" ..
                         ((r.n or 0) > 0 and format(" |cff888888(%d)|r", r.n) or ""))
                     b:Show()
                 else
@@ -9816,14 +9927,16 @@ do
         if not name then return end
         -- to one of your own characters: move the attachments' purchase records to them, each unit carrying
         -- an even share of the postage
-        local first = First(name)
-        local me = First(Normalize(UnitName("player")))
         local units = 0
         for _, it in ipairs(items or {}) do units = units + (it.n or 1) end
         local postage = items and items.postage or 0
-        if items and #items > 0 and first ~= me then
+        local mine = MyCharFor(name)
+        -- mailed one of yours by its full name: that's its surname
+        local mc = mine and DB.myChars and DB.myChars[mine]
+        if type(mc) == "table" and IsFull(Normalize(name)) then mc.full = Normalize(name) end
+        if items and #items > 0 and mine then
             for c in pairs(DB.myChars or {}) do
-                if First(Normalize(c)) == first then
+                if c == mine then
                     local each = units > 0 and postage / units or 0
                     for _, it in ipairs(items) do pcall(Acq.Move, it.id, it.n, c, each) end
                     if postage > 0 then
@@ -12977,7 +13090,7 @@ do
             -- from before farms were per character: whose pick it was isn't known, so nobody inherits it
             DB.settings.farmActive = nil
         end
-        local key = (UnitName("player") or "?") .. "-" .. (GetRealmName and GetRealmName() or "")
+        local key = CharName() .. "-" .. (GetRealmName and GetRealmName() or "")
         local list = DB.farmActiveBy[key]
         if not list then list = {} DB.farmActiveBy[key] = list end
         -- farms added with "Add it" before they joined the farm you were at: several active without
@@ -17901,7 +18014,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
             end)
         end
         -- vendor prices: use this character's own (reputation discounts differ between characters)
-        local me = UnitName("player")
+        local me = CharName()
         for _, v in pairs(DB.vendor) do
             if v.pc and me and v.pc[me] then v.p = v.pc[me] end
         end
