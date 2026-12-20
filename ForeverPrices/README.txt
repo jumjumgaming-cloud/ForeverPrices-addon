@@ -2,12 +2,12 @@ ForeverPrices - auction house helper for WoW Forever
 =====================================================
 
 INSTALL
-1. Close WoW.
-2. Unzip this file. You get a folder called "ForeverPrices".
-3. Put that folder in your game's AddOns folder:
-     World of Warcraft\_forever_\Interface\AddOns\
-   (so you end up with ...\Interface\AddOns\ForeverPrices\ForeverPrices.toc)
-4. Start WoW. On the character screen, click "AddOns" and make sure ForeverPrices is ticked.
+1. Unzip the file.
+2. Double-click "Install ForeverPrices.bat" (next to this folder in the zip). It finds WoW Forever
+   (or asks you to pick its _forever_ folder), puts ForeverPrices in Interface\AddOns and turns on
+   auto-update. No account, nothing to sign in to.
+3. Start WoW (or type /reload). On the character screen, under AddOns, ForeverPrices should be ticked.
+If Windows warns the first time, choose "More info" and then "Run anyway".
 
 FIRST TIME
 - Open an auction house and press "FP Full Scan". Keep the AH open until the bar is done
@@ -26,15 +26,13 @@ WHAT YOU GET
   on a tooltip for the details.
 
 UPDATING
-In this folder:
-- "Turn on auto-update.bat": double-click once. It then checks for a new version every hour
-  (hidden) and installs it. After an update type /reload in the game: it says
-  "Updated to a new version" in chat.
-- "Update ForeverPrices.bat": double-click to check right now.
-- "Turn off auto-update.bat": stops the hourly check.
+Automatic: checked every 15 minutes; the game then says in chat "A new update is available.
+Type /reload to get the new version." In this folder:
+- "Update ForeverPrices.bat": check right now.
+- "Turn off auto-update.bat" / "Turn on auto-update.bat": stop or restart the automatic checks.
 It only downloads from github.com/jumjumgaming-cloud/ForeverPrices-addon and only changes this
 folder. Your prices and history are kept: they're saved in WTF\Account\...\SavedVariables.
-If Windows asks the first time, choose "More info" and then "Run anyway".
+/fp updates off: no "new update" chat message.
 
 Drop chances (Drops.lua) come from the CMaNGOS Classic database (GPLv3):
 https://github.com/cmangos/classic-db

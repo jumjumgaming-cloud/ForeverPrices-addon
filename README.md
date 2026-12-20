@@ -8,11 +8,13 @@ An auction house helper addon for **WoW Forever**: prices in item tooltips for b
 
 ## Install
 
-1. Close WoW.
-2. Unzip the file. You get a folder called `ForeverPrices`.
-3. Put that folder in your game's AddOns folder: `World of Warcraft\_forever_\Interface\AddOns\`
-   (so you end up with `...\Interface\AddOns\ForeverPrices\ForeverPrices.toc`).
-4. Start WoW. On the character screen, click **AddOns** and make sure ForeverPrices is ticked.
+1. Unzip the file.
+2. Double-click **Install ForeverPrices.bat**. It finds WoW Forever (or asks you to pick its `_forever_` folder), puts ForeverPrices in `Interface\AddOns`, and turns on auto-update.
+3. Start WoW (or type `/reload`). On the character screen, under **AddOns**, ForeverPrices should be ticked.
+
+That's all: no account, nothing to sign in to. New versions install by themselves (checked every 15 minutes), and the game tells you in chat: *A new update is available. Type /reload to get the new version.*
+
+If Windows warns about the file the first time, choose *More info* then *Run anyway*.
 
 ## First time
 
@@ -30,15 +32,12 @@ An auction house helper addon for **WoW Forever**: prices in item tooltips for b
 
 ## Updating
 
-In the `ForeverPrices` folder (inside `Interface\AddOns`):
+Nothing to do: it's automatic. In the `ForeverPrices` folder (inside `Interface\AddOns`) you'll also find:
 
-- **Turn on auto-update.bat** - double-click once. From then on it checks for a new version every hour (hidden, no window) and installs it. After an update, type `/reload` in the game and it says *Updated to a new version* in chat.
-- **Update ForeverPrices.bat** - double-click to check right now.
-- **Turn off auto-update.bat** - stops the hourly check.
+- **Update ForeverPrices.bat** - check for a new version right now.
+- **Turn off auto-update.bat** / **Turn on auto-update.bat** - stop or restart the automatic checks.
 
-The updater only downloads from this page (no GitHub account needed) and only changes the `ForeverPrices` folder. Your prices and history are kept: they're saved in `WTF\Account\...\SavedVariables`, not in the addon folder. (You can also just download the zip again and replace the folder.)
-
-If Windows asks whether to run a downloaded file the first time, choose *More info* then *Run anyway*.
+The updater only downloads from this page and only changes the `ForeverPrices` folder. Your prices and history are kept: they're saved in `WTF\Account\...\SavedVariables`, not in the addon folder. To stop the *new update* chat message: `/fp updates off`.
 
 ---
 

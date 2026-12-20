@@ -15,6 +15,26 @@ function Say([string]$m) {
     if (-not $Quiet) { Write-Host $m }
 }
 
+# Tell the game whether this PC updates by itself (Version.lua, read at login/reload): then its "a new
+# update is available" message says /reload, else to run the update. An hourly task from an older version
+# of this file becomes every 15 minutes.
+$Task = 'ForeverPrices auto-update'
+function Set-AutoFlag {
+    $null = schtasks /Query /TN $Task 2>$null
+    $on = ($LASTEXITCODE -eq 0)
+    if ($on -and -not (Test-Path (Join-Path $Addon 'autoupdate15.txt'))) {
+        $vbs = Join-Path $Addon 'ForeverPricesUpdate.vbs'
+        $null = schtasks /Create /F /SC MINUTE /MO 15 /TN $Task /TR "wscript.exe `"$vbs`"" 2>$null
+        if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $Addon 'autoupdate15.txt') -Value 'every 15 minutes' }
+    }
+    $vf = Join-Path $Addon 'Version.lua'
+    if (-not (Test-Path $vf)) { return }
+    $lines = @(Get-Content $vf | Where-Object { $_ -notmatch '^ForeverPricesBuild\.auto' })
+    if ($on) { $lines += 'ForeverPricesBuild.auto = 15' }
+    $text = ($lines -join "`r`n") + "`r`n"
+    if ($text -ne ((Get-Content $vf -Raw) -replace "`r?`n", "`r`n")) { Set-Content -Path $vf -Value $text -NoNewline -Encoding ASCII }
+}
+
 try {
     if (-not (Test-Path (Join-Path $Addon 'ForeverPrices.toc'))) { throw "this isn't the ForeverPrices addon folder ($Addon)" }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -23,7 +43,7 @@ try {
     $cur = ''
     $vf = Join-Path $Addon 'version.txt'
     if (Test-Path $vf) { $cur = (Get-Content $vf -Raw).Trim() }
-    if ($latest -eq $cur) { Say "Up to date ($cur)."; exit 0 }
+    if ($latest -eq $cur) { Say "Up to date ($cur)."; Set-AutoFlag; exit 0 }
 
     $tmp = Join-Path $env:TEMP ('ForeverPrices-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -48,4 +68,6 @@ try {
 } catch {
     Say "Update failed: $($_.Exception.Message)"
     exit 1
+} finally {
+    try { Set-AutoFlag } catch { }
 }

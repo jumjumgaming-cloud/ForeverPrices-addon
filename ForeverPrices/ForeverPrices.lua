@@ -12139,6 +12139,11 @@ SlashCmdList.FOREVERPRICES = function(msg)
         Drops.NodeDebug()
     elseif cmd == "sinks" or cmd == "losers" then
         ShowWindow("sinks")
+    elseif cmd == "updates" then
+        DB.settings.noUpdateNews = (a1 == "off") or nil
+        Print(DB.settings.noUpdateNews and "Update news is off: ForeverPrices won't tell you when a new version is out."
+            or "Update news is on: chat says when a new version is out (/fp updates off to stop).")
+        if not DB.settings.noUpdateNews and PriceHist.Versions then PriceHist.Versions.Join() end
     elseif cmd == "share" then
         -- the name as typed (with its capitals): "/fp share Anna Larsson"
         local name = strtrim(msg or ""):match("^%S+%s+(.+)$")
@@ -18742,6 +18747,126 @@ do
     end
     if ForeverPricesDebug then ForeverPricesDebug.Share = Share ForeverPricesDebug.RealmDB = function() return realmDB end ForeverPricesDebug.Housekeeping = Housekeeping end
     Share.Enc, Share.Dec, Share.Checksum, Share.SerVal, Share.DeVal = enc, dec, Checksum, SerVal, DeVal
+end
+
+----------------------------------------------------------------------
+-- "A new update is available": ForeverPrices players tell each other which version they run, in a hidden
+-- chat channel (and your guild and group). When someone runs a newer one than yours, it's out - and your
+-- PC fetches it by itself (the sync companion within a minute, the friends' auto-update every 15 minutes),
+-- so once there's been time for that, chat says to type /reload. The game itself can't see new files on
+-- disk until a /reload. A version is the time its code was made (ForeverPricesBuild.ct): the same number
+-- in your build and the public download. Nothing is acted on: what others say only decides that message.
+----------------------------------------------------------------------
+do
+    local V = {}
+    PriceHist.Versions = V
+    local PREFIX, CHANNEL = "FPver1", "ForeverPricesV"
+    local newest, told, lastAnswer, answering = 0, nil, 0, false
+
+    local function Mine()
+        local b = ForeverPricesBuild
+        if type(b) ~= "table" then return 0, nil end
+        return tonumber(b.ct) or 0, b.auto
+    end
+    local function Send(dist, target)
+        local ct = Mine()
+        if ct <= 0 or not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
+        pcall(C_ChatInfo.SendAddonMessage, PREFIX, "V" .. ct, dist, target)
+    end
+    function V.Announce()
+        if DB.settings.noUpdateNews then return end
+        local id = GetChannelName and GetChannelName(CHANNEL)
+        if type(id) == "number" and id > 0 then Send("CHANNEL", id) end
+        if IsInGuild and IsInGuild() then Send("GUILD") end
+        if IsInGroup and IsInGroup() then Send((IsInRaid and IsInRaid()) and "RAID" or "PARTY") end
+    end
+
+    -- a newer version is out (made at ct): say so once it can be on this PC - the newest one that can,
+    -- once each
+    function V.Tell(ct)
+        local mine, auto = Mine()
+        if not ct or ct <= mine + 60 or (told and ct <= told) then return end
+        local every = tonumber(auto) or (auto and 15)
+        local wait = Sync.self and 180 or (every and (every * 60 + 600)) or 0
+        local due = ct + wait
+        if time() < due then
+            C_Timer.After(min(3600, due - time() + 1), function() V.Tell(ct) end)
+            return
+        end
+        if told and told >= ct then return end
+        told = ct
+        if Sync.self or every then
+            Print("|cff40ff40A new update is available.|r Type /reload to get the new version.")
+        else
+            Print("|cff40ff40A new update is available.|r Double-click \"Update ForeverPrices.bat\" in the ForeverPrices folder (Interface\\AddOns), then type /reload. (\"Turn on auto-update.bat\" does it by itself from then on.)")
+        end
+    end
+
+    function V.OnMessage(prefix, text, channel)
+        if prefix ~= PREFIX or type(text) ~= "string" then return end
+        local ct = tonumber(text:match("^V(%d+)$"))
+        if not ct or ct > time() + 86400 then return end -- (nothing from the future)
+        local mine = Mine()
+        if ct > newest then newest = ct end
+        V.Tell(ct)
+        if ct >= mine then lastAnswer = GetTime() end -- someone has answered already
+        -- they're behind: answer in a few seconds, unless someone else does first
+        if channel == "CHANNEL" and mine > 0 and ct + 60 < mine and not answering then
+            answering = true
+            local d = 2 + math.random() * 10
+            local asked = GetTime()
+            C_Timer.After(d, function()
+                answering = false
+                if lastAnswer < asked then V.Announce() end
+            end)
+        end
+    end
+
+    -- the channel, out of sight: no chat tab shows it, its join notice hidden
+    local function HideChannel()
+        for i = 1, (NUM_CHAT_WINDOWS or 10) do
+            local cf = _G["ChatFrame" .. i]
+            if cf and ChatFrame_RemoveChannel then pcall(ChatFrame_RemoveChannel, cf, CHANNEL) end
+        end
+    end
+    if ChatFrame_AddMessageEventFilter then
+        local function hide(_, _, ...)
+            for i = 1, select("#", ...) do
+                local a = select(i, ...)
+                if type(a) == "string" and a:find(CHANNEL, 1, true) then return true end
+            end
+        end
+        ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL_NOTICE", hide)
+        ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL_NOTICE_USER", hide)
+    end
+    function V.Join()
+        if DB.settings.noUpdateNews then return end
+        if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX) end
+        local id = GetChannelName and GetChannelName(CHANNEL)
+        if not (type(id) == "number" and id > 0) then
+            if JoinTemporaryChannel then pcall(JoinTemporaryChannel, CHANNEL)
+            elseif JoinChannelByName then pcall(JoinChannelByName, CHANNEL) end
+        end
+        C_Timer.After(2, HideChannel)
+        C_Timer.After(6, function() pcall(V.Announce) end)
+    end
+
+    local f = CreateFrame("Frame")
+    f:RegisterEvent("CHAT_MSG_ADDON")
+    f:RegisterEvent("PLAYER_ENTERING_WORLD")
+    local joined
+    f:SetScript("OnEvent", function(_, event, ...)
+        if event == "PLAYER_ENTERING_WORLD" then
+            if joined then return end
+            joined = true
+            C_Timer.After(20, function() pcall(V.Join) end)
+            -- and once an hour (someone may have missed it)
+            if C_Timer.NewTicker then C_Timer.NewTicker(3600, function() pcall(V.Announce) end) end
+            return
+        end
+        pcall(V.OnMessage, ...)
+    end)
+    function V.Newest() return newest end
 end
 
 ----------------------------------------------------------------------
