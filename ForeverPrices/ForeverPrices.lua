@@ -9183,6 +9183,21 @@ local function SetupAHUI()
     end)
     flipBtn:SetScript("OnLeave", GameTooltip_Hide)
 
+    -- share your data with another player who has ForeverPrices
+    local shareBtn = CreateFrame("Button", nil, AuctionHouseFrame, "UIPanelButtonTemplate")
+    shareBtn:SetSize(110, 22)
+    shareBtn:SetPoint("TOPLEFT", flipBtn, "BOTTOMLEFT", 0, -4)
+    shareBtn:SetText("FP Share data")
+    shareBtn:SetScript("OnClick", function() if PriceHist.Share then PriceHist.Share.Ask() end end)
+    shareBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine("Share data")
+        GameTooltip:AddLine("Send your prices, sales and farming data to another player who has ForeverPrices. They get a prompt to accept. It fills in what they're missing; nothing newer of theirs is replaced.", 1, 1, 1, true)
+        GameTooltip:AddLine("Prices only go to players on your ruleset (other rulesets have other auction houses).", 0.6, 0.6, 0.6, true)
+        GameTooltip:Show()
+    end)
+    shareBtn:SetScript("OnLeave", GameTooltip_Hide)
+
     -- Simple mode: plain, short tooltips and panels; the Profit Table and Flip calculator hidden
     local simpleBtn = CreateFrame("Button", nil, AuctionHouseFrame, "UIPanelButtonTemplate")
     simpleBtn:SetSize(110, 22)
@@ -9217,7 +9232,7 @@ local function SetupAHUI()
     label:SetWidth(160)
     label:SetJustifyH("LEFT")
     ahUI.scan, ahUI.deals, ahUI.label = scan, tbl, label
-    ahUI.quick, ahUI.top, ahUI.sync, ahUI.simple, ahUI.flipped = quick, topBtn, syncBtn, simpleBtn, flipBtn
+    ahUI.quick, ahUI.top, ahUI.sync, ahUI.simple, ahUI.flipped, ahUI.share = quick, topBtn, syncBtn, simpleBtn, flipBtn, shareBtn
     CreateCalc()
     CreateOverlayDriver()
     CreateCancelPanel()
@@ -9236,9 +9251,16 @@ end
 local Housekeeping = {}
 do
     -- The realm name can be empty right at login; check again shortly after.
+    -- WoW Forever gives no realm name, but each ruleset (Normal, Roleplay...: separate servers with their
+    -- own auction houses) has its own realm ID - the number of the WTF\Account\...\93 folder. Its data is
+    -- kept apart under "#93" (it was all under "" before, every ruleset together).
     local function RealmName()
         local r = GetRealmName and GetRealmName() or ""
         if r == "" and GetNormalizedRealmName then r = GetNormalizedRealmName() or "" end
+        if r == "" and GetRealmID then
+            local ok, id = pcall(GetRealmID)
+            if ok and type(id) == "number" and id > 0 then r = "#" .. id end
+        end
         return r
     end
     Housekeeping.RealmName = RealmName
@@ -9326,7 +9348,8 @@ do
         if DB.realms[""] and not DB.realms[real] then
             DB.realms[real] = DB.realms[""]
             DB.realms[""] = nil
-            Print("Moved saved prices to realm \"" .. real .. "\".")
+            Print(real:find("^#") and ("Your saved prices now belong to your ruleset (" .. real:sub(2) .. "): each ruleset has its own auction houses, so their prices are kept apart.")
+                or ("Moved saved prices to realm \"" .. real .. "\"."))
         end
         DB.realms[real] = DB.realms[real] or {}
         realmDB = DB.realms[real]
@@ -11658,7 +11681,7 @@ do
         local y = -8
         -- the FP buttons: three in a row
         local btns = {}
-        for _, b in ipairs({ ahUI.scan, ahUI.quick, ahUI.top, ahUI.flipped, ahUI.sync, ahUI.simple, ahUI.deals }) do
+        for _, b in ipairs({ ahUI.scan, ahUI.quick, ahUI.top, ahUI.flipped, ahUI.share, ahUI.sync, ahUI.simple, ahUI.deals }) do
             if type(b) == "table" and b.IsShown and b:IsShown() then btns[#btns + 1] = b end
         end
         local bw = floor((W - 8) / 3)
@@ -12025,6 +12048,10 @@ SlashCmdList.FOREVERPRICES = function(msg)
         Drops.NodeDebug()
     elseif cmd == "sinks" or cmd == "losers" then
         ShowWindow("sinks")
+    elseif cmd == "share" then
+        -- the name as typed (with its capitals): "/fp share Anna Larsson"
+        local name = strtrim(msg or ""):match("^%S+%s+(.+)$")
+        if name and PriceHist.Share then PriceHist.Share.Start(name) elseif PriceHist.Share then PriceHist.Share.Ask() end
     elseif cmd == "flipped" or cmd == "flipprofit" or cmd == "profit" then
         ShowWindow("flipped")
     elseif cmd == "simple" then
@@ -17868,6 +17895,747 @@ do
         if type(b) == "table" and b.commit then Print(format("  Version: %s (%s)", b.subject or "?", b.commit:sub(1, 7))) end
         Print("  /fp sync now - save and upload right away (reloads the UI)")
     end
+end
+
+----------------------------------------------------------------------
+-- Share data with another player (who has ForeverPrices too), in game, through addon whispers.
+-- You: "FP Share data" (or /fp share Name). They get a prompt: Accept / Decline. On Accept their addon
+-- says what it already has (its ruleset, and each AH's latest scans), and yours sends only what helps:
+--   market data - only within the same ruleset (WoW Forever's rulesets are separate servers with their
+--     own auction houses; layers of one ruleset share it): every item's latest price where yours is
+--     newer than their latest full scan, long-term averages of what you saw since their latest scan,
+--     and prices and sales from after their latest scan (in 3-hour steps), for the last 24 hours
+--   farming data - any ruleset (the same world): mob spots, loot tables, respawn times, farm stats
+-- Merging, with no double counting and newest first:
+--   latest price: the newer one per item; long-term average: the more recent day's, days seen = the
+--   most either saw; prices and sales: only from after the receiver's latest scan of that AH (its own
+--   scans have counted the sales before that - adding the other's would count them twice), one point per
+--   3 hours, on fixed times (sharing again replaces it, never adds); farming: per mob, whichever saw it more
+--   (their kills aren't added to yours: the same kill can't be told apart once shared on)
+-- Sending is paced: as fast as the game lets addons whisper (up to 10 a second, about 2 KB), slower when
+-- it says so. A few minutes, while you play; up to ~10 for someone who has no data at all.
+----------------------------------------------------------------------
+do
+    local Share = {}
+    PriceHist.Share = Share
+    local PREFIX = "FPshare1"
+    local VERSION = "1"
+    local CHUNK = 230              -- characters of data per whisper (the game allows 255)
+    local WINDOW = 40              -- whispers sent ahead of the last one the other side confirmed
+    local STEP = 180               -- minutes per price/sales point sent (fixed: a repeated share replaces, never adds)
+    local MAX_IN = 4 * 1024 * 1024 -- the most we accept (a full share is well under 1 MB)
+    local B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+    local function enc(n)
+        n = floor((n or 0) + 0.5)
+        local neg = n < 0
+        if neg then n = -n end
+        local s = ""
+        repeat
+            local d = n % 36
+            s = B36:sub(d + 1, d + 1) .. s
+            n = floor(n / 36)
+        until n == 0
+        return neg and ("-" .. s) or s
+    end
+    local function dec(s) return s and tonumber(s, 36) end
+
+    -- the ruleset this character plays on (Housekeeping.RealmName: "#93" on WoW Forever)
+    local function Ruleset() return Housekeeping.RealmName() or "" end
+    local function RulesetText(r)
+        if not r or r == "" then return "unknown" end
+        return (r:gsub("^#", ""))
+    end
+
+    local function Normalize(name)
+        if not name then return nil end
+        name = name:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+        if name == "" then return nil end
+        return (name:gsub("(%S)(%S*)", function(a, b) return a:upper() .. b:lower() end))
+    end
+    -- a name as shown ("Anna Larsson", not "Anna Larsson-93")
+    local function Short(n)
+        if not n then return "?" end
+        if Ambiguate then local ok, s = pcall(Ambiguate, n, "none") if ok and s then return s end end
+        return n
+    end
+    local function Same(a, b)
+        a, b = a and Short(a):lower(), b and Short(b):lower()
+        return a and b and a == b
+    end
+
+    ---------------------------------------------------------------- sending, paced
+    local function SendRaw(target, text)
+        if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return false end
+        local ok, r = pcall(C_ChatInfo.SendAddonMessage, PREFIX, text, "WHISPER", target)
+        if not ok then return false end
+        -- (newer clients return a result code, older ones nothing or true/false)
+        if r == nil or r == true or r == 0 then return true end
+        local E = Enum and Enum.SendAddonMessageResult
+        if E and r == E.Success then return true end
+        return false
+    end
+
+    local out -- the share being sent: { to, chunks, i (next to send), acked, every, nextAt, lastAck, startedAt }
+    local inc -- the share being received: { from, parts, have, n, sum, cutoff, ... }
+    local asked -- the prompt on screen: { from, ruleset, at }
+    local waiting -- our request, not answered yet: { to, at }
+
+    local function Checksum(s)
+        local a, b = 1, 0
+        for i = 1, #s, 1 do
+            a = (a + s:byte(i)) % 65521
+            b = (b + a) % 65521
+        end
+        return enc(b * 65536 + a)
+    end
+
+    local function Progress(done, total)
+        return format("%d%%", total > 0 and floor(done * 100 / total) or 100)
+    end
+
+    local ticker
+    local function Tick()
+        local now = GetTime()
+        if waiting and now - waiting.at > 90 then
+            Print(format("No answer from %s about sharing. They need ForeverPrices (a version with sharing) and to be online on the same ruleset - check the name (with the surname: \"Anna Larsson\").", waiting.to))
+            waiting = nil
+        end
+        if asked and now - asked.at > 120 then
+            if Share.prompt then Share.prompt:Hide() end
+            SendRaw(asked.from, "D")
+            asked = nil
+        end
+        if inc and now - (inc.last or now) > 120 then
+            Print(format("Receiving data from %s stopped: nothing came for 2 minutes. Nothing was changed.", inc.from))
+            inc = nil
+        end
+        if not out or not out.sum then return end -- (still preparing)
+        -- nothing confirmed for a while: send again from the last confirmed one
+        if now - out.lastAck > 20 then
+            out.i, out.lastAck = out.acked + 1, now
+            out.every = min(out.every * 1.5, 2)
+            out.retries = (out.retries or 0) + 1
+            if out.retries > 6 then
+                Print(format("Sharing with %s stopped: no answer from their game (offline?). Nothing was changed on their side.", out.to))
+                out = nil
+                return
+            end
+        end
+        if now < out.nextAt then return end
+        local n = #out.chunks
+        -- a piece they say went missing goes first
+        local miss = out.resend and table.remove(out.resend, 1)
+        if miss then
+            if miss > out.acked and miss < out.i and out.chunks[miss] and not SendRaw(out.to, "P" .. enc(miss) .. ":" .. out.chunks[miss]) then
+                table.insert(out.resend, 1, miss)
+                out.every = min(out.every * 1.6, 2)
+            end
+            out.nextAt = now + out.every
+            return
+        end
+        if out.i <= n then
+            if out.i - out.acked > WINDOW then return end
+            if SendRaw(out.to, "P" .. enc(out.i) .. ":" .. out.chunks[out.i]) then
+                out.i = out.i + 1
+                out.every = max(0.1, out.every * 0.97)
+                out.nextAt = now + out.every
+            else
+                out.every = min(out.every * 1.6, 2) -- the game said slow down
+                out.nextAt = now + 1
+            end
+        elseif not out.endSent or now - out.endSent > 10 then
+            if SendRaw(out.to, "E" .. enc(n) .. ":" .. out.sum) then out.endSent = now end
+            out.nextAt = now + 1
+        end
+        local pct = floor(out.acked * 100 / max(1, n))
+        if pct >= (out.said or 0) + 25 and pct < 100 then
+            out.said = pct - pct % 25
+            local left = (n - out.acked) * out.every
+            Print(format("Sharing with %s: %d%% (about %d min left).", out.to, out.said, floor(left / 60 + 0.99)))
+        end
+    end
+    local function Ticking()
+        if not ticker then ticker = C_Timer.NewTicker(0.1, function() pcall(Tick) end) end
+    end
+
+    ---------------------------------------------------------------- what we have (the receiver's side of "Accept")
+    -- per AH (the market's key: Horde, Alliance, Neutral): its latest scan and latest full scan
+    local function Summary()
+        local parts = { "A", VERSION, Ruleset() }
+        local mk = {}
+        for key, m in pairs(realmDB or {}) do
+            if type(m) == "table" and type(m.items) == "table" and next(m.items) then
+                -- (a share that brought newer data counts as a scan here: sharing again sends only what's newer)
+                local sc = max(m.scan or 0, m.shared or 0)
+                mk[#mk + 1] = key .. "=" .. enc(sc) .. "," .. enc(max(m.fullT or m.scan or 0, m.shared or 0))
+            end
+        end
+        parts[#parts + 1] = table.concat(mk, ";")
+        return table.concat(parts, "\t")
+    end
+
+    ---------------------------------------------------------------- the farm tables, as text (and back, checked)
+    local function SerVal(v, out)
+        local t = type(v)
+        if t == "table" then
+            out[#out + 1] = "{"
+            local first = true
+            for k, x in pairs(v) do
+                local kt, xt = type(k), type(x)
+                if (kt == "number" or kt == "string") and (xt == "number" or xt == "string" or xt == "boolean" or xt == "table") then
+                    if not first then out[#out + 1] = "," end
+                    first = false
+                    SerVal(k, out)
+                    out[#out + 1] = "="
+                    SerVal(x, out)
+                end
+            end
+            out[#out + 1] = "}"
+        elseif t == "number" then
+            if v == floor(v) and math.abs(v) < 2 ^ 50 then out[#out + 1] = "i" .. enc(v)
+            else out[#out + 1] = "f" .. format("%.6g", v) .. ";" end
+        elseif t == "boolean" then
+            out[#out + 1] = v and "T" or "F"
+        else
+            v = tostring(v):gsub("[~|%z]", "?")
+            out[#out + 1] = "s" .. enc(#v) .. ":" .. v
+        end
+    end
+    -- reads one value at position p; returns value, next position (errors on anything malformed)
+    local function DeVal(s, p, depth)
+        if depth > 12 then error("too deep") end
+        local c = s:sub(p, p)
+        if c == "{" then
+            local t = {}
+            p = p + 1
+            if s:sub(p, p) == "}" then return t, p + 1 end
+            while true do
+                local k, v
+                k, p = DeVal(s, p, depth + 1)
+                if s:sub(p, p) ~= "=" then error("bad table") end
+                v, p = DeVal(s, p + 1, depth + 1)
+                if type(k) ~= "number" and type(k) ~= "string" then error("bad key") end
+                t[k] = v
+                local d = s:sub(p, p)
+                if d == "}" then return t, p + 1 end
+                if d ~= "," then error("bad table") end
+                p = p + 1
+            end
+        elseif c == "i" then
+            local num, e = s:match("^(%-?[0-9a-z]+)()", p + 1)
+            if not num then error("bad number") end
+            return tonumber(num, 36), e
+        elseif c == "f" then
+            local num, e = s:match("^([^;]+);()", p + 1)
+            local v = num and tonumber(num)
+            if not v or v ~= v or v == math.huge or v == -math.huge then error("bad number") end
+            return v, e
+        elseif c == "T" then return true, p + 1
+        elseif c == "F" then return false, p + 1
+        elseif c == "s" then
+            local len, e = s:match("^([0-9a-z]+):()", p + 1)
+            len = len and tonumber(len, 36)
+            if not len or len > 4096 then error("bad string") end
+            return s:sub(e, e + len - 1), e + len
+        end
+        error("bad value")
+    end
+
+    -- the shape each farm table's entries must have (anything else is left out)
+    local function okLoot(v)
+        if type(v) ~= "table" or type(v.n) ~= "number" or type(v.i) ~= "table" then return false end
+        for id, x in pairs(v.i) do
+            if type(id) ~= "number" or type(x) ~= "table" or type(x.u or 0) ~= "number" or type(x.k or 0) ~= "number" then return false end
+        end
+        return v.name == nil or type(v.name) == "string"
+    end
+    local function okRespawn(v)
+        if type(v) ~= "table" or type(v.n) ~= "number" or type(v.b) ~= "table" then return false end
+        for k, x in pairs(v.b) do if type(k) ~= "number" or type(x) ~= "number" then return false end end
+        return true
+    end
+    local function okStats(v)
+        if type(v) ~= "table" then return false end
+        for k, x in pairs(v) do
+            if type(k) ~= "string" or (type(x) ~= "number" and type(x) ~= "table" and type(x) ~= "boolean") then return false end
+        end
+        return true
+    end
+    local function nSpots(v) if type(v) ~= "string" then return 0 end local _, c = v:gsub(";", "") return c + 1 end
+    local FARM = {
+        spots = { ok = function(v) return type(v) == "string" and #v < 60000 end, more = function(a, b) return nSpots(a) > nSpots(b) end },
+        loot = { ok = okLoot, more = function(a, b) return (a.n or 0) > (b.n or 0) end },
+        respawn = { ok = okRespawn, more = function(a, b) return (a.n or 0) > (b.n or 0) end },
+        farmStats = { ok = okStats, more = function() return false end }, -- (only what they don't have: it's their farming)
+    }
+
+    ---------------------------------------------------------------- building what we send (spread over frames)
+    -- they: their Summary (ruleset, per AH latest scan and full scan)
+    local function Build(they, done)
+        local co = coroutine.create(function()
+            local rec = {}
+            local function add(s) rec[#rec + 1] = s end
+            add("H" .. VERSION .. "," .. Ruleset() .. "," .. (CharName():gsub("[~,]", "")) .. "," .. enc(time()))
+            local sameRules = they.ruleset == Ruleset()
+            local now = time()
+            local today = floor(now / 86400)
+            local counted = { prices = 0, avgs = 0, points = 0, mobs = 0 }
+            if sameRules then
+                for key, m in pairs(realmDB or {}) do
+                    if type(m) == "table" and type(m.items) == "table" and next(m.items) and key ~= "BMAH" then
+                        local theirs = they.markets[key]
+                        local scanCut = theirs and theirs.scan or 0
+                        local fullCut = theirs and theirs.full or 0
+                        add("M" .. key .. "," .. enc(m.scan or 0))
+                        local k = 0
+                        -- latest prices newer than their latest full scan
+                        for id, e in pairs(m.items) do
+                            if type(id) == "number" and e.p and (e.t or 0) > fullCut then
+                                add("i" .. enc(id) .. "," .. enc(e.p) .. "," .. enc(e.q or 0) .. "," .. enc(e.qn or 0) .. "," .. enc((e.t or 0) / 60))
+                                counted.prices = counted.prices + 1
+                            end
+                            k = k + 1
+                            if k % 800 == 0 then coroutine.yield() end
+                        end
+                        -- long-term averages, of days after their latest scan of this AH (theirs is as new otherwise)
+                        local fromDay = floor(scanCut / 86400)
+                        for id, h in pairs(m.hist or {}) do
+                            if type(id) == "number" and h.e and h.d and (scanCut == 0 or h.d > fromDay) then
+                                add("h" .. enc(id) .. "," .. enc(h.e) .. "," .. enc(h.n or 1) .. "," .. enc(today - h.d))
+                                counted.avgs = counted.avgs + 1
+                            end
+                            k = k + 1
+                            if k % 800 == 0 then coroutine.yield() end
+                        end
+                        -- prices and sales after their latest scan, last 24 hours, a point per 3 hours (whole
+                        -- steps only, the one their scan falls in left out: no step counted by both)
+                        local from = max(scanCut, now - 86400)
+                        local firstStep = floor(from / 60 / STEP) + 1
+                        for id, str in pairs(m.ser or {}) do
+                            local lt = type(id) == "number" and Series.LastTime(m, id)
+                            if lt and lt > firstStep * STEP * 60 then
+                                local steps, order = {}, {}
+                                for ts, ps, qs, ss in str:gmatch("(%x+):(%x+):(%x+):(%x+)") do
+                                    local st = floor(tonumber(ts, 16) / STEP)
+                                    if st >= firstStep then
+                                        local b = steps[st]
+                                        if not b then b = { s = 0 } steps[st] = b order[#order + 1] = st end
+                                        b.p, b.q, b.s = tonumber(ps, 16), tonumber(qs, 16), b.s + tonumber(ss, 16)
+                                    end
+                                end
+                                if #order > 0 then
+                                    -- "s<item>,<first step>:<steps on>,<price>,<quantity>,<sold>;..."
+                                    local parts, prev = {}, order[1]
+                                    for _, st in ipairs(order) do
+                                        local b = steps[st]
+                                        parts[#parts + 1] = enc(st - prev) .. "," .. enc(b.p) .. "," .. enc(b.q) .. "," .. enc(b.s)
+                                        prev = st
+                                    end
+                                    add("s" .. enc(id) .. "," .. enc(order[1]) .. ":" .. table.concat(parts, ";"))
+                                    counted.points = counted.points + #order
+                                end
+                            end
+                            k = k + 1
+                            if k % 400 == 0 then coroutine.yield() end
+                        end
+                    end
+                end
+            end
+            -- farming data
+            for name in pairs(FARM) do
+                local src = DB[name]
+                if type(src) == "table" then
+                    for npc, v in pairs(src) do
+                        if type(npc) == "number" or type(npc) == "string" then
+                            local o = {}
+                            SerVal(npc, o)
+                            o[#o + 1] = "="
+                            SerVal(v, o)
+                            add("F" .. name .. "," .. table.concat(o))
+                            counted.mobs = counted.mobs + 1
+                        end
+                    end
+                    coroutine.yield()
+                end
+            end
+            return table.concat(rec, "~"), counted, sameRules
+        end)
+        local function step()
+            local ok, payload, counted, sameRules = coroutine.resume(co)
+            if not ok then Print("Sharing failed while preparing the data: " .. tostring(payload)) return end
+            if coroutine.status(co) == "dead" then done(payload, counted, sameRules) else C_Timer.After(0, step) end
+        end
+        step()
+    end
+
+    ---------------------------------------------------------------- merging what we got (spread over frames)
+    local function Merge(payload, cutoffs, done)
+        local co = coroutine.create(function()
+            local got = { prices = 0, avgs = 0, points = 0, mobs = 0, otherRules = false }
+            local now = time()
+            local today = floor(now / 86400)
+            local m, cut, newPts
+            local function flushPts()
+                if not (m and newPts) then return end
+                m.ser = m.ser or {}
+                for id, list in pairs(newPts) do m.ser[id] = Series.MergeStr(m.ser[id], table.concat(list, ";")) end
+                newPts = nil
+            end
+            local sameRules, k = false, 0
+            for rec in payload:gmatch("[^~]+") do
+                local c, body = rec:sub(1, 1), rec:sub(2)
+                if c == "H" then
+                    local ver, rules = strsplit(",", body)
+                    if ver ~= VERSION then error("a different version of sharing - both of you need the newest ForeverPrices") end
+                    sameRules = (rules or "") == Ruleset()
+                    got.otherRules = not sameRules
+                    got.theirRules = rules
+                elseif c == "M" then
+                    flushPts()
+                    local key, sc = body:match("^([^,]+),?([0-9a-z]*)")
+                    if sameRules and key and key ~= "" and #key < 20 then
+                        realmDB[key] = realmDB[key] or { items = {} }
+                        m = realmDB[key]
+                        m.items = m.items or {}
+                        sc = dec(sc)
+                        if sc and sc <= now + 600 then m.shared = max(m.shared or 0, sc) end
+                        cut = cutoffs[key] or 0 -- their points only after your latest scan of this AH
+                        newPts = {}
+                    else
+                        m = nil
+                    end
+                elseif m and c == "i" then
+                    local a, b, q, qn, tm = strsplit(",", body)
+                    local id, p, t = dec(a), dec(b), (dec(tm) or 0) * 60
+                    if id and id > 0 and id < 1e7 and p and p > 0 and p < 1e12 and t <= now + 600 then
+                        local l = m.items[id]
+                        if not l or (l.t or 0) < t then
+                            m.items[id] = { p = p, q = dec(q) or 0, qn = dec(qn), t = t }
+                            got.prices = got.prices + 1
+                        end
+                    end
+                elseif m and c == "h" then
+                    local a, e, n, dd = strsplit(",", body)
+                    local id, ev, nv, d = dec(a), dec(e), dec(n), today - (dec(dd) or 0)
+                    if id and id > 0 and id < 1e7 and ev and ev > 0 and ev < 1e12 and nv and d <= today then
+                        m.hist = m.hist or {}
+                        local l = m.hist[id]
+                        if not l then
+                            m.hist[id] = { d = d, e = ev, n = nv, o = {} }
+                            got.avgs = got.avgs + 1
+                        elseif d > (l.d or 0) then
+                            l.e, l.n, l.d, l.o = ev, max(nv, l.n or 1), d, {}
+                            got.avgs = got.avgs + 1
+                        elseif nv > (l.n or 1) then
+                            l.n = nv
+                        end
+                    end
+                elseif m and c == "s" then
+                    local a, st0, rest = body:match("^([0-9a-z]+),([0-9a-z]+):(.+)$")
+                    local id, st = dec(a), dec(st0)
+                    if id and id > 0 and id < 1e7 and st then
+                        -- (whole steps after your latest scan only: the step it falls in, your scans counted)
+                        local firstStep = floor(cut / 60 / STEP) + 1
+                        for d, p, q, sd in rest:gmatch("([0-9a-z]+),([0-9a-z]+),([0-9a-z]+),([0-9a-z]+)") do
+                            st = st + (dec(d) or 0)
+                            p, q, sd = dec(p), dec(q), dec(sd)
+                            local t = st * STEP * 60
+                            if p and p > 0 and p < 1e12 and q and sd and st >= firstStep and t <= now + 600 then
+                                newPts[id] = newPts[id] or {}
+                                local list = newPts[id]
+                                list[#list + 1] = format("%x:%x:%x:%x", st * STEP, p, q, sd) -- (on fixed times: sharing again replaces it)
+                                got.points = got.points + 1
+                            end
+                        end
+                    end
+                elseif c == "F" then
+                    local name, rest = body:match("^([%a]+),(.+)$")
+                    local f = name and FARM[name]
+                    if f then
+                        local ok, npc, v = pcall(function()
+                            local key, p = DeVal(rest, 1, 0)
+                            if rest:sub(p, p) ~= "=" then error("bad") end
+                            local val, e = DeVal(rest, p + 1, 0)
+                            if e ~= #rest + 1 then error("bad") end
+                            return key, val
+                        end)
+                        if ok and (type(npc) == "number" or type(npc) == "string") and f.ok(v) then
+                            DB[name] = DB[name] or {}
+                            local l = DB[name][npc]
+                            if l == nil or f.more(v, l) then
+                                DB[name][npc] = v
+                                got.mobs = got.mobs + 1
+                            end
+                        end
+                    end
+                end
+                k = k + 1
+                if k % 600 == 0 then coroutine.yield() end
+            end
+            flushPts()
+            return got
+        end)
+        local function step()
+            local ok, got = coroutine.resume(co)
+            if not ok then done(nil, got) return end
+            if coroutine.status(co) == "dead" then done(got) else C_Timer.After(0, step) end
+        end
+        step()
+    end
+
+    ---------------------------------------------------------------- the prompts (big buttons)
+    local function Box(name, h)
+        local f = CreateFrame("Frame", name, UIParent, "BackdropTemplate")
+        f:SetSize(460, h)
+        f:SetPoint("CENTER", 0, 140)
+        f:SetFrameStrata("DIALOG")
+        f:SetBackdrop({ bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32, insets = { left = 11, right = 12, top = 12, bottom = 11 } })
+        f:EnableMouse(true)
+        f:SetMovable(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        f.text = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+        f.text:SetPoint("TOP", 0, -24)
+        f.text:SetWidth(410)
+        if Flip.UIScale then f:SetScale(Flip.UIScale()) end
+        f:Hide()
+        return f
+    end
+    local function Button(parent, text, w, fn)
+        local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+        b:SetSize(w, 34)
+        b:SetText(text)
+        local fs = b.GetFontString and b:GetFontString()
+        if type(fs) == "table" and fs.SetFontObject then fs:SetFontObject(GameFontNormalLarge or GameFontNormal) end
+        b:SetScript("OnClick", fn)
+        return b
+    end
+
+    -- "Share data": who with?
+    function Share.Ask()
+        local f = Share.askBox
+        if not f then
+            f = Box("ForeverPricesShareAsk", 190)
+            f.text:SetText("Share your ForeverPrices data with:\n|cffaaaaaa(a player on your ruleset who has ForeverPrices - name and surname)|r")
+            local e = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+            e:SetSize(300, 32)
+            e:SetPoint("TOP", 0, -84)
+            e:SetAutoFocus(true)
+            e:SetFontObject(GameFontHighlightLarge or GameFontHighlight)
+            f.edit = e
+            local send = Button(f, "Share", 140, function()
+                local n = e:GetText()
+                f:Hide()
+                Share.Start(n)
+            end)
+            send:SetPoint("BOTTOMRIGHT", f, "BOTTOM", -8, 20)
+            local cancel = Button(f, "Cancel", 140, function() f:Hide() end)
+            cancel:SetPoint("BOTTOMLEFT", f, "BOTTOM", 8, 20)
+            e:SetScript("OnEnterPressed", function() send:Click() end)
+            e:SetScript("OnEscapePressed", function() f:Hide() end)
+            Share.askBox = f
+        end
+        f.edit:SetText("")
+        f:Show()
+    end
+
+    -- they asked: Accept / Decline
+    local function Prompt(from, theirRules)
+        local f = Share.prompt
+        if not f then
+            f = Box("ForeverPricesSharePrompt", 220)
+            f.accept = Button(f, "Accept", 160, function() f:Hide() Share.Accept() end)
+            f.accept:SetPoint("BOTTOMRIGHT", f, "BOTTOM", -8, 20)
+            f.decline = Button(f, "Decline", 160, function() f:Hide() Share.Decline() end)
+            f.decline:SetPoint("BOTTOMLEFT", f, "BOTTOM", 8, 20)
+            Share.prompt = f
+        end
+        local same = theirRules == Ruleset()
+        f.text:SetText(format("|cffffd100%s|r would like to share their ForeverPrices data with you.\n\n%s\nAccept?",
+            Short(from),
+            same and "|cffccccccPrices, sales and farming spots and loot. It's added to yours: nothing of yours is replaced by anything older.|r"
+                or format("|cffccccccThey play on another ruleset (%s, you: %s): only their farming spots and loot would be used - their prices are for another auction house.|r",
+                    RulesetText(theirRules), RulesetText(Ruleset()))))
+        f:Show()
+        if PlaySound and SOUNDKIT and SOUNDKIT.READY_CHECK then pcall(PlaySound, SOUNDKIT.READY_CHECK) end
+    end
+
+    ---------------------------------------------------------------- the conversation
+    function Share.Start(name)
+        name = Normalize(name)
+        if not name then Print("Sharing: type the player's name (with the surname, as you'd mail them).") return end
+        if out or waiting then Print("Already sharing with " .. ((out and out.to) or waiting.to) .. " - one at a time.") return end
+        if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX) end
+        if not SendRaw(name, "Q" .. VERSION .. "\t" .. Ruleset() .. "\t" .. (CharName():gsub("\t", " "))) then
+            Print("Sharing: couldn't reach " .. name .. ".")
+            return
+        end
+        waiting = { to = name, at = GetTime() }
+        Ticking()
+        Print(format("Asked %s to accept your ForeverPrices data (they get a prompt).", name))
+    end
+
+    function Share.Accept()
+        if not asked then return end
+        local from = asked.from
+        -- the receiving side remembers its latest scan per AH now: their prices and sales count only after it
+        local cutoffs = {}
+        for key, m in pairs(realmDB or {}) do if type(m) == "table" then cutoffs[key] = max(m.scan or 0, m.shared or 0) end end
+        inc = { from = from, parts = {}, have = 0, n = nil, cutoffs = cutoffs, last = GetTime(), size = 0, ruleset = asked.ruleset }
+        asked = nil
+        SendRaw(from, Summary())
+        Ticking()
+        Print(format("Receiving ForeverPrices data from %s... (a few minutes; you can keep playing)", Short(from)))
+    end
+
+    function Share.Decline()
+        if not asked then return end
+        SendRaw(asked.from, "D")
+        asked = nil
+    end
+
+    local function Received()
+        local d = inc
+        local parts = {}
+        for i = 1, d.n do parts[i] = d.parts[i] end
+        local payload = table.concat(parts)
+        if Checksum(payload) ~= d.sum then
+            Print(format("The data from %s arrived damaged - nothing was changed. Ask them to share again.", Short(d.from)))
+            SendRaw(d.from, "X")
+            inc = nil
+            return
+        end
+        SendRaw(d.from, "F")
+        inc = nil
+        Print("Got it - adding it to your data...")
+        Merge(payload, d.cutoffs, function(got, err)
+            if not got then Print("Couldn't use the shared data: " .. tostring(err) .. ". Nothing more was changed.") return end
+            if Drops then Drops.memo = {} end
+            Flip.topCache = nil
+            if got.otherRules then
+                Print(format("Added from %s: %d mobs' farming data. (Their prices weren't used: they play on another ruleset - %s; you: %s.)",
+                    Short(d.from), got.mobs, RulesetText(got.theirRules), RulesetText(Ruleset())))
+            else
+                Print(format("Added from %s: %d newer prices, %d long-term averages, %d price and sales records, %d mobs' farming data.",
+                    Short(d.from), got.prices, got.avgs, got.points, got.mobs))
+            end
+        end)
+    end
+
+    function Share.OnMessage(prefix, text, channel, sender)
+        if prefix ~= PREFIX or channel ~= "WHISPER" or type(text) ~= "string" then return end
+        local c = text:sub(1, 1)
+        if c == "Q" then
+            local ver, rules, name = strsplit("\t", text:sub(2))
+            if ver ~= VERSION then
+                SendRaw(sender, "V" .. VERSION)
+                Print(format("%s tried to share ForeverPrices data, but your versions differ - update ForeverPrices (both of you).", Short(sender)))
+                return
+            end
+            if asked or inc or out or waiting then SendRaw(sender, "B") return end
+            asked = { from = sender, ruleset = rules or "", at = GetTime() }
+            Ticking()
+            Prompt(sender, rules or "")
+        elseif c == "A" and waiting and Same(sender, waiting.to) then
+            local _, ver, rules, mk = strsplit("\t", text)
+            if ver ~= VERSION then Print("Their ForeverPrices has a different version of sharing - both of you need the newest.") waiting = nil return end
+            local they = { ruleset = rules or "", markets = {} }
+            for key, a, b in (mk or ""):gmatch("([^=;]+)=([0-9a-z]+),([0-9a-z]+)") do
+                they.markets[key] = { scan = dec(a) or 0, full = dec(b) or 0 }
+            end
+            local to = waiting.to
+            waiting = nil
+            out = { to = sender, chunks = {}, i = 1, acked = 0, every = 0.25, nextAt = 0, lastAck = GetTime() + 30 }
+            Print(format("%s accepted. Preparing your data...", to))
+            Build(they, function(payload, counted, sameRules)
+                local chunks = {}
+                for i = 1, #payload, CHUNK do chunks[#chunks + 1] = payload:sub(i, i + CHUNK - 1) end
+                out.chunks, out.sum, out.lastAck = chunks, Checksum(payload), GetTime()
+                local mins = floor(#chunks * 0.15 / 60 + 0.99)
+                Print(format("Sharing with %s: %s%s farming data (%d KB, about %d min). You can keep playing - stay online.",
+                    to, sameRules and format("%d prices, %d averages, %d price and sales records, ", counted.prices, counted.avgs, counted.points) or "",
+                    sameRules and "and" or "only (you play on different rulesets, so no prices):", floor(#payload / 1024 + 0.5), mins))
+            end)
+        elseif c == "D" and waiting and Same(sender, waiting.to) then
+            Print(waiting.to .. " declined.")
+            waiting = nil
+        elseif c == "B" and waiting and Same(sender, waiting.to) then
+            Print(waiting.to .. " is busy with another share - try again in a few minutes.")
+            waiting = nil
+        elseif c == "V" and waiting and Same(sender, waiting.to) then
+            Print(waiting.to .. " has a different version of ForeverPrices - both of you need the newest.")
+            waiting = nil
+        elseif c == "N" and out and Same(sender, out.to) then
+            local n = dec(text:sub(2))
+            if n then out.resend = out.resend or {} out.resend[#out.resend + 1] = n out.lastAck = GetTime() end
+        elseif c == "K" and out and Same(sender, out.to) then
+            local n = dec(text:sub(2))
+            if n and n > out.acked then out.acked, out.lastAck, out.retries = n, GetTime(), 0 end
+        elseif c == "F" and out and Same(sender, out.to) then
+            Print(format("Shared with %s: done.", out.to))
+            out = nil
+        elseif c == "X" and out and Same(sender, out.to) then
+            Print(format("Sharing with %s failed (the data arrived damaged). Try again.", out.to))
+            out = nil
+        elseif inc and Same(sender, inc.from) then
+            if c == "P" then
+                local seq, data = text:match("^P([0-9a-z]+):(.*)$")
+                seq = dec(seq)
+                if not seq or seq < 1 or seq > 50000 then return end
+                inc.last = GetTime()
+                if not inc.parts[seq] then
+                    inc.parts[seq] = data
+                    inc.size = inc.size + #data
+                    if inc.size > MAX_IN then
+                        Print("The shared data is far bigger than it should be - stopped, nothing was changed.")
+                        SendRaw(sender, "X")
+                        inc = nil
+                        return
+                    end
+                end
+                local h = inc.have
+                while inc.parts[h + 1] do h = h + 1 end
+                inc.have = h
+                -- a gap: ask for that piece (once every few seconds)
+                if seq > h + 1 then
+                    inc.nacked = inc.nacked or {}
+                    local at = inc.nacked[h + 1]
+                    if not at or GetTime() - at > 5 then
+                        inc.nacked[h + 1] = GetTime()
+                        SendRaw(sender, "N" .. enc(h + 1))
+                    end
+                end
+                if h % 10 == 0 or (inc.n and h >= inc.n) then SendRaw(sender, "K" .. enc(h)) end
+                if inc.n and h >= inc.n then Received() end
+            elseif c == "E" then
+                local n, sum = text:match("^E([0-9a-z]+):([0-9a-z]+)$")
+                inc.n, inc.sum, inc.last = dec(n), sum, GetTime()
+                SendRaw(sender, "K" .. enc(inc.have))
+                if inc.n and inc.have >= inc.n then Received() end
+            end
+        end
+    end
+
+    local f = CreateFrame("Frame")
+    f:RegisterEvent("CHAT_MSG_ADDON")
+    f:RegisterEvent("PLAYER_LOGIN")
+    f:SetScript("OnEvent", function(_, event, ...)
+        if event == "PLAYER_LOGIN" then
+            if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX) end
+            return
+        end
+        local ok, err = pcall(Share.OnMessage, ...)
+        if not ok then Print("Sharing: something went wrong (" .. tostring(err) .. ").") end
+    end)
+    function Share.State()
+        if out then return "sending" elseif waiting then return "waiting" elseif inc then return "receiving" elseif asked then return "asked" end
+        return "idle"
+    end
+    if ForeverPricesDebug then ForeverPricesDebug.Share = Share end
+    Share.Enc, Share.Dec, Share.Checksum, Share.SerVal, Share.DeVal = enc, dec, Checksum, SerVal, DeVal
 end
 
 ----------------------------------------------------------------------
