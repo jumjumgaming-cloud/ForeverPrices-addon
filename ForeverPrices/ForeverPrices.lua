@@ -4186,6 +4186,13 @@ do
         "favs", "favGone", "favNative", "upkeep", "gold", "goldLog", "goldSession", "lotsClaimed", "scanLog" }
     local PER_CHAR = { mailHold = true, favNative = true, gold = true, goldLog = true, goldSession = true, lotsClaimed = true }
     local LISTS = { flipLog = true, mailGot = true, scanLog = true }
+    -- Kept per faction too: on a ruleset with Horde and Alliance characters there are two faction AHs
+    -- (the neutral one is shared), and these are your sales there as one total per item
+    -- (stored as "itemStats@Horde"...). The rest says whose it is (every record names its character).
+    O.FAC_KEYS = { itemStats = true, peerStats = true, sinks = true }
+    local function Fac() return UnitFactionGroup and UnitFactionGroup("player") or nil end
+    O.Fac = Fac
+    local function store(k, fac) return (O.FAC_KEYS[k] and fac) and (k .. "@" .. fac) or k end
     local BY_TIME = { mailTo = true, favs = true, favGone = true } -- maps whose entries say when (t, or the time itself)
 
     local function own(rk)
@@ -4340,32 +4347,84 @@ do
         end
     end
 
-    -- the records of ruleset rk in use (DB.ledger, DB.gold... are its own from now)
+    -- One-off per ruleset: its sales totals from before factions were told apart (o.itemStats...) go to
+    -- the faction most of its trades are from; another faction's share, from its own trades, comes off
+    -- them and is that faction's.
+    function O.FacSplit(o)
+        if o.itemStats == nil and o.peerStats == nil and o.sinks == nil then return end
+        local entries = type(o.ledger) == "table" and o.ledger.entries or {}
+        local count, byFac = {}, {}
+        for _, e in ipairs(entries) do
+            local f = PriceHist.FacOf(e)
+            if f then
+                count[f] = (count[f] or 0) + 1
+                byFac[f] = byFac[f] or {}
+                byFac[f][#byFac[f] + 1] = e
+            end
+        end
+        local home, best = Fac(), -1
+        for f, n in pairs(count) do if n > best then home, best = f, n end end
+        if not home then return end
+        local mixed = o.itemStats
+        for f, list in pairs(byFac) do
+            if f ~= home and type(mixed) == "table" and PriceHist.StatsOf and o[store("itemStats", f)] == nil then
+                local theirs = PriceHist.StatsOf(list)
+                if theirs then
+                    o[store("itemStats", f)] = theirs
+                    for name, st in pairs(theirs) do
+                        local m = mixed[name]
+                        if type(m) == "table" then
+                            for fld, v in pairs(st) do
+                                if type(v) == "number" and type(m[fld]) == "number" and fld ~= "last" and fld ~= "id" then m[fld] = m[fld] - v end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        for k in pairs(O.FAC_KEYS) do
+            if o[k] ~= nil then
+                local sk = store(k, home)
+                if o[sk] == nil then o[sk] = o[k] end
+                o[k] = nil
+            end
+        end
+    end
+
+    -- the records of ruleset rk in use (DB.ledger, DB.gold... are its own from now; the per-faction
+    -- ones are your faction's there)
     function O.Activate(rk)
-        if not rk or rk == "" or O.active == rk then return end
+        if not rk or rk == "" then return end
+        local fac = Fac()
+        if O.active == rk and O.fac == fac then return end
         if O.active then O.StoreBack() end
         -- a session that ended without putting them back (left in the saved file): back to theirs
         if DB.ownActive then
             local o = own(DB.ownActive)
             for _, k in ipairs(O.KEYS) do
-                if DB[k] ~= nil then Absorb(o, k, DB[k]) DB[k] = nil end
+                if DB[k] ~= nil then Absorb(o, store(k, DB.ownFac), DB[k]) DB[k] = nil end
             end
-            DB.ownActive, O.savedStray = nil, nil
+            DB.ownActive, DB.ownFac, O.savedStray = nil, nil, nil
         end
         if not DB.ownSplit then O.Split(rk) end
         local o = own(rk)
+        if fac then O.FacSplit(o) end
         for _, k in ipairs(O.KEYS) do
             local stray = DB[k]
             if stray ~= nil then
                 -- left at the top after the last session put them back: that one's; else this one's
-                local from = (O.savedStray and O.savedStray[k] == stray and DB.ownLast) or rk
-                Absorb(own(from), k, stray)
+                if O.savedStray and O.savedStray[k] == stray and DB.ownLast then
+                    Absorb(own(DB.ownLast), store(k, DB.ownLastFac), stray)
+                else
+                    Absorb(o, store(k, fac), stray)
+                end
             end
-            DB[k] = o[k]
-            o[k] = nil
+            local sk = store(k, fac)
+            DB[k] = o[sk]
+            o[sk] = nil
         end
         O.savedStray = nil
-        DB.ownActive, O.active = rk, rk
+        DB.ownActive, DB.ownFac, O.active, O.fac = rk, fac, rk, fac
         if O.Relink then pcall(O.Relink) end
     end
 
@@ -4374,13 +4433,14 @@ do
     function O.StoreBack(temp)
         local rk = O.active or DB.ownActive
         if not rk then return end
+        local fac = O.active and O.fac or DB.ownFac
         local o = own(rk)
         for _, k in ipairs(O.KEYS) do
-            if DB[k] ~= nil then o[k] = DB[k] end
+            if DB[k] ~= nil then o[store(k, fac)] = DB[k] end
             DB[k] = nil
         end
-        DB.ownActive, O.active = nil, nil
-        if not temp then DB.ownLast = rk end
+        DB.ownActive, DB.ownFac, O.active, O.fac = nil, nil, nil, nil
+        if not temp then DB.ownLast, DB.ownLastFac = rk, fac end
     end
 
     -- at load, before anything is written: what's at the top level now came from the saved file
@@ -4389,6 +4449,21 @@ do
         O.savedStray = {}
         for _, k in ipairs(O.KEYS) do if DB[k] ~= nil then O.savedStray[k] = DB[k] end end
     end
+end
+
+-- the faction of the character a record (a posting, a trade) is from
+function PriceHist.FacOf(rec)
+    if type(rec) ~= "table" then return nil end
+    if rec.fac then return rec.fac end
+    local c = rec.char and DB.myChars and DB.myChars[rec.char]
+    return type(c) == "table" and c.f or nil
+end
+-- is a record of the faction AH from your faction's? (A ruleset can have Horde and Alliance characters:
+-- two faction AHs, separate markets. The neutral AH is one for both.) Not known: counts as yours.
+function PriceHist.SameAH(rec, ah)
+    if (ah or (type(rec) == "table" and rec.ah)) ~= "Faction" then return true end
+    local f, me = PriceHist.FacOf(rec), UnitFactionGroup and UnitFactionGroup("player")
+    return not f or not me or f == me
 end
 
 -- is this record (a posting, a character...) from the ruleset you're on? Records from before rulesets
@@ -4418,6 +4493,7 @@ end
 AddEntry = function(e)
     e.t = e.t or time()
     e.char = e.char or CharName()
+    if not e.fac and e.char == CharName() and UnitFactionGroup then e.fac = UnitFactionGroup("player") end
     ledger.entries[#ledger.entries + 1] = e
     if PriceHist.SinkNote then pcall(PriceHist.SinkNote, e) end
     while #ledger.entries > MAX_LOG do table.remove(ledger.entries, 1) end
@@ -4594,7 +4670,7 @@ function PriceHist.SinkAdvice(id, ah)
         local lastUnit
         for i = #ledger.entries, 1, -1 do
             local e = ledger.entries[i]
-            if e.kind == "post" and e.id == id and e.ah == ah and e.unit then lastUnit = e.unit break end
+            if e.kind == "post" and e.id == id and e.ah == ah and e.unit and PriceHist.SameAH(e) then lastUnit = e.unit break end
         end
         if vH and vH.rp and lastUnit and lastUnit > vH.rp * 1.15 then
             tips[#tips + 1] = format("ask less: you ask %s, but buyers on the %s pay about %s", Money(floor(lastUnit + 0.5)), LABEL[ah] or ah, Money(floor(vH.rp + 0.5)))
@@ -5158,6 +5234,7 @@ local function CommitPost(auctionID)
     p.t = time()
     p.auctionID = auctionID
     p.rs = PriceHist.Ruleset()
+    p.fac = UnitFactionGroup and UnitFactionGroup("player") or nil
     if Acq.CarryTake then pcall(Acq.CarryTake, p) end
     table.insert(ledger.posts, p)
     AddEntry({ kind = "post", id = p.id, name = p.name, qty = p.qty, unit = p.unit, ah = p.ah, deposit = p.deposit })
@@ -7188,6 +7265,7 @@ ForeverPricesDebug.StatsAll = StatsAll
 ForeverPricesDebug.SellRate = SellRate
 ForeverPricesDebug.Sync = Sync
 ForeverPricesDebug.Ledger = function() return ledger end
+ForeverPricesDebug.AddEntry = function(e) return AddEntry(e) end
 
 ----------------------------------------------------------------------
 -- /fp debug: what the addon can see (to diagnose features that don't show up)
@@ -9874,7 +9952,7 @@ do
         table.sort(list, function(a, b) return (a.label or a.name) < (b.label or b.name) end)
         local others = {}
         for name, r in pairs(DB.mailTo or {}) do
-            if not seen[name] and not IsMe(name) and not r.hidden and IsFull(name) then
+            if not seen[name] and not IsMe(name) and not r.hidden and IsFull(name) and (not r.f or r.f == faction) then
                 others[#others + 1] = { name = name, n = r.n or 0, t = r.t or 0 }
             end
         end
@@ -10349,10 +10427,12 @@ do
         DB.mailTo = DB.mailTo or {}
         local r = DB.mailTo[name] or { n = 0 }
         r.n, r.t, r.hidden = (r.n or 0) + 1, time(), nil
+        r.f = UnitFactionGroup("player") -- (no mail to the other faction)
         DB.mailTo[name] = r
         if panel and panel:IsShown() then panel.Refresh() end
     end
     function MailHelper.Failed() pendingTo, pendingItems = nil, nil end
+    MailHelper.Recipients = Recipients
     if ForeverPricesDebug then ForeverPricesDebug.MailHelper = MailHelper end
 end
 
@@ -10687,7 +10767,7 @@ do
         -- listing price each.
         local trades, myName = {}, NameOf(id)
         for _, le in ipairs(DB.ledger and DB.ledger.entries or {}) do
-            if (le.kind == "buy" or le.kind == "sell") and le.ah == kind and (le.t or 0) >= from
+            if (le.kind == "buy" or le.kind == "sell") and le.ah == kind and (le.t or 0) >= from and PriceHist.SameAH(le)
                 and (le.id == id or (not le.id and le.name and le.name == myName)) then
                 local each = (le.total and le.qty and le.qty > 0) and le.total / le.qty or le.unit
                 if each and each > 0 then
@@ -17853,7 +17933,8 @@ do
         for _, p in ipairs(led.posts) do
             if p.ah == kind and p.id and p.unit and (not onlyID or p.id == onlyID)
                 and (p.qty or 1) > 0 and now - (p.t or 0) < MAX_AGE
-                and PriceHist.SameRuleset(p.rs, p.char) then -- (another ruleset's AH is another market)
+                and PriceHist.SameRuleset(p.rs, p.char) and PriceHist.SameAH(p, kind) then
+                -- (another ruleset's AH, or the other faction's, is another market)
                 local x = mine[p.id]
                 if not x then x = { min = math.huge, posts = {} } mine[p.id] = x end
                 x.min = min(x.min, floor(p.unit + 0.5))
@@ -18156,7 +18237,23 @@ do
                 end
                 local was = O.active
                 O.Activate(rn)
-                acc(Sync.MergeOwn(rr.own, src, t, selfName))
+                -- the per-faction ones: your faction's merge as before, another faction's sales totals
+                -- are kept as that PC's for that faction
+                local fac = O.fac
+                local view = setmetatable({}, { __index = rr.own })
+                if fac then
+                    view.itemStats = rr.own["itemStats@" .. fac] or rr.own.itemStats
+                    view.peerStats = rr.own["peerStats@" .. fac] or rr.own.peerStats
+                end
+                acc(Sync.MergeOwn(view, src, t, selfName))
+                local mine = DB.realms[rn].own
+                for k, st in pairs(rr.own) do
+                    local f = type(k) == "string" and k:match("^itemStats@(.+)$")
+                    if f and f ~= fac and type(st) == "table" then
+                        mine["peerStats@" .. f] = mine["peerStats@" .. f] or {}
+                        mine["peerStats@" .. f][src] = { stats = copy(st), t = t }
+                    end
+                end
                 if was then O.Activate(was) else O.StoreBack(true) end
             end
         end
